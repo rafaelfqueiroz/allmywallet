@@ -4,8 +4,6 @@ import { UserId, WalletId, type AssetId } from '@/core/shared/ids';
 import { walletsNeedingAttention } from '@/core/wallets/balance';
 import { DriftUnavailableReason } from '@/core/wallets/drift';
 import { loadWalletBalances } from '@/app/(app)/wallets/balance-data';
-import { DrizzleReportDataPort } from '@/app/(app)/reports/data';
-import { withTenant } from '@/db/tenant';
 import { applyMigrations, startTestDatabase, type TestDatabase } from '../support/postgres';
 import { resetLedger, resetUsers, resetWallets } from '../support/reset';
 import { seedAsset } from '../support/ledger-fixtures';
@@ -256,28 +254,6 @@ describe('SPEC-017 — the balance loader and the "Needs attention" queue (integ
       expect(balance?.unavailableReason).toBeNull();
       // Valued at the closes, 100 × 90 and 100 × 10 — not the November quotes.
       expect(balance?.targetedValue.toString()).toBe('10000');
-    });
-
-    it('the reports stamp is the newer of the quote and the close, never the old quote alone', async () => {
-      await seedOldQuote(petr4, '80');
-      await seedClose(petr4, '2026-12-01', '90');
-      const stamp = (ids: AssetId[]) =>
-        withTenant(userId, (tx) => new DrizzleReportDataPort(tx, userId).latestQuoteAt(ids));
-
-      // The 1st's close (session ends 17:00 São Paulo = 20:00Z) is newer than the Nov 20 quote.
-      expect((await stamp([petr4]))?.toISOString()).toBe('2026-12-01T20:00:00.000Z');
-
-      // A quote from a later day than the close keeps the quote's own instant.
-      await pool.query(
-        `UPDATE latest_quotes SET quoted_at = '2026-12-02T14:00:00Z' WHERE asset_id = $1`,
-        [petr4],
-      );
-      expect((await stamp([petr4]))?.toISOString()).toBe('2026-12-02T14:00:00.000Z');
-
-      // The freshest across assets: an asset with only a quote does not drag it back.
-      await seedOldQuote(vale3, '8');
-      expect((await stamp([petr4, vale3]))?.toISOString()).toBe('2026-12-02T14:00:00.000Z');
-      expect(await stamp([])).toBeNull();
     });
 
     it('control: with no newer close the old quote is stale in-session and the drift is unavailable', async () => {

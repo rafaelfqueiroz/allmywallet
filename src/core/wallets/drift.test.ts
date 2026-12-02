@@ -237,7 +237,7 @@ describe('isPriceUsable — BR-017-21’s three inputs', () => {
 
   /** SPEC-008 BR-008-24 (#271): an asset outside the intraday set is priced at its official close. */
   it('accepts a holding priced at its official close, however old its quote row is', () => {
-    const staleRow = new Date('2026-11-20T17:00:00Z');
+    const staleRow = new Date('2026-08-10T17:00:00Z');
     expect(isPriceUsable({ ...base, fetchedAt: staleRow })).toBe(false);
     expect(isPriceUsable({ ...base, fetchedAt: staleRow, pricedAtOfficialClose: true })).toBe(true);
     expect(isPriceUsable({ ...base, fetchedAt: null, pricedAtOfficialClose: true })).toBe(true);
