@@ -74,45 +74,50 @@ export const REGISTRY = {
     schema: z.number().int().min(1).max(1440),
     default: 30,
     levels: ['deployment'],
-    description: 'Minutes between quote polls during market hours.',
-    range: 'integer, 1–1440',
-  },
-  'quotes.degradation_ladder': {
-    key: 'quotes.degradation_ladder',
-    schema: z
-      .array(z.number().int().min(1).max(1440))
-      .min(1)
-      .refine((ladder) => ladder.every((v, i) => i === 0 || v > (ladder[i - 1] ?? 0)), {
-        message: 'must be strictly ascending',
-      }),
-    default: [30, 60, 120],
-    levels: ['deployment'],
     description:
-      'SPEC-008 BR-008-22: cadence steps (minutes) the poller degrades through under budget pressure.',
-    range: 'ascending integer array, each 1–1440',
+      'Floor on minutes between two polls of one asset during market hours (SPEC-008 BR-008-02).',
+    range: 'integer, 1–1440',
   },
   'quotes.ondemand_reserve_pct': {
     key: 'quotes.ondemand_reserve_pct',
     schema: z.number().int().min(0).max(100),
     default: 10,
     levels: ['deployment'],
-    description: 'Percent of the monthly quote quota reserved for on-demand requests (FR-6.21).',
+    description: 'Percent of the request quota reserved for on-demand requests (FR-6.21).',
     range: 'integer percent, 0–100',
   },
-  'quotes.monthly_quota': {
-    key: 'quotes.monthly_quota',
+  'quotes.request_quota': {
+    key: 'quotes.request_quota',
     schema: z.number().int().min(1),
-    default: 15000,
+    default: 1000,
     levels: ['deployment'],
-    description: 'Provider request budget per calendar month (F6.1).',
+    description:
+      "Provider request quota per rolling window — brapi's free plan (SPEC-008 BR-008-19). The provider's own report caps spending when it sends one.",
     range: 'positive integer',
+  },
+  'quotes.quota_window_days': {
+    key: 'quotes.quota_window_days',
+    schema: z.number().int().min(1).max(31),
+    default: 30,
+    levels: ['deployment'],
+    description: "Length in days of the provider's rolling quota window (SPEC-008 BR-008-19).",
+    range: 'integer, 1–31',
+  },
+  'quotes.intraday_polls_per_asset': {
+    key: 'quotes.intraday_polls_per_asset',
+    schema: z.number().int().min(1).max(28),
+    default: 3,
+    levels: ['deployment'],
+    description:
+      'Intraday polls per asset per session, spread over it; the daily allowance then covers as many assets as fit (SPEC-008 BR-008-22).',
+    range: 'integer, 1–28',
   },
   'quotes.budget_alert_pct': {
     key: 'quotes.budget_alert_pct',
     schema: z.number().int().min(1).max(100),
     default: 70,
     levels: ['deployment'],
-    description: 'Percent of the monthly quota that raises a budget alert (FR-6.13).',
+    description: 'Percent of the rolling-window quota that raises a budget alert (FR-6.13).',
     range: 'integer percent, 1–100',
   },
   'quotes.provider': {

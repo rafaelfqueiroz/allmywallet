@@ -5,14 +5,24 @@ import { err, ok, type Result } from '@/core/shared/result';
 import { QuotesErrorCode } from './errors';
 import { isQuoteStale } from './staleness';
 import { hasOndemandBudget } from './budget';
+import {
+  holdUntil,
+  isHoldActive,
+  quotaReportFromError,
+  retryAfterSecondsFromError,
+} from './quota-state';
+import { addDays, nextSessionOpen } from './trading-days';
+import { QuoteProviderErrorCode } from './ports';
 import type {
   AssetCatalogPort,
   BudgetCounterPort,
   Clock,
   LatestQuote,
+  ProviderQuotaReport,
   QuoteProvider,
   QuoteRateLimiter,
   QuoteRepositoryPort,
+  QuoteRuntimeStatePort,
   TradingCalendar,
 } from './ports';
 
@@ -29,6 +39,12 @@ export interface QuoteReadThroughPorts {
   readonly clock: Clock;
   readonly budgetCounter: BudgetCounterPort;
   readonly rateLimiter: QuoteRateLimiter;
+  /**
+   * BR-008-27: the refusal hold and the provider's quota report. Optional so a
+   * caller with no persistence (a test of the pure path) still works; every
+   * production composition supplies it.
+   */
+  readonly runtimeState?: QuoteRuntimeStatePort;
 }
 
 export interface QuoteView {
@@ -49,7 +65,9 @@ export interface QuoteView {
 export interface GetQuoteOptions {
   /** The effective `quotes.cadence_minutes` (may be runtime-degraded, BR-008-22) — read by the caller, since core/ cannot read config. */
   readonly cadenceMinutes: number;
-  readonly monthlyQuota: number;
+  /** `quotes.request_quota` / `quotes.quota_window_days` — the rolling window the reserve is measured over (BR-008-19/20). */
+  readonly requestQuota: number;
+  readonly quotaWindowDays: number;
   readonly ondemandReservePct: number;
   readonly onDemand: boolean;
   /** Required when `onDemand` is true and `skipRateLimit` is not set. */
@@ -67,10 +85,6 @@ export interface GetQuoteOptions {
    * session being open.
    */
   readonly allowFetch?: boolean;
-}
-
-function yearMonthOf(clock: Clock): string {
-  return clock.today().slice(0, 7);
 }
 
 /**
@@ -124,15 +138,48 @@ export async function getQuote(
   // BR-008-20: on-demand spend cannot dip into the scheduled share.
   let budgetExhausted = false;
   if (needsFetch) {
-    const usage = await ports.budgetCounter.getUsage(yearMonthOf(ports.clock));
-    if (!hasOndemandBudget(usage, options.monthlyQuota, options.ondemandReservePct)) {
+    const today = ports.clock.today();
+    // BR-008-27: a quota refusal holds every quote request, on-demand included.
+    const heldUntil = (await ports.runtimeState?.getHoldUntil()) ?? null;
+    const usage = await ports.budgetCounter.usageBetween(
+      addDays(today, -(options.quotaWindowDays - 1)),
+      today,
+    );
+    if (
+      isHoldActive(heldUntil, now) ||
+      !hasOndemandBudget(usage, options.requestQuota, options.ondemandReservePct)
+    ) {
       budgetExhausted = true;
       needsFetch = false;
     }
   }
 
   if (needsFetch) {
+    // BR-008-21: every request sent counts, accepted or refused — counted
+    // before it is sent, so a refusal or a network error is counted too.
+    await ports.budgetCounter.increment(ports.clock.today(), 'ondemand');
     const fetched = await ports.provider.fetchQuote(asset.code);
+    const quota: ProviderQuotaReport | undefined = fetched.ok
+      ? fetched.value.quota
+      : quotaReportFromError(fetched.error);
+    if (quota && ports.runtimeState) {
+      await ports.runtimeState.setProviderQuota({ ...quota, observedAt: now });
+    }
+    if (
+      !fetched.ok &&
+      fetched.error.code === QuoteProviderErrorCode.QUOTA_REFUSED &&
+      ports.runtimeState
+    ) {
+      await ports.runtimeState.setHoldUntil(
+        holdUntil(
+          now,
+          retryAfterSecondsFromError(fetched.error),
+          nextSessionOpen((date) => ports.calendar.sessionFor(date), now, ports.clock.today()),
+        ),
+        'SPEC-008 BR-008-27: the provider refused a request (HTTP 429); every quote request is held',
+      );
+      budgetExhausted = true;
+    }
     if (!fetched.ok) {
       // BR-008-18/BR-008-27: a provider failure does not loop-retry here — the
       // caller (or a later scheduled poll) gets the next attempt. If nothing
@@ -151,7 +198,6 @@ export async function getQuote(
         source: fetched.value.source,
       };
       await ports.repository.upsertLatestQuote(fresh);
-      await ports.budgetCounter.increment(yearMonthOf(ports.clock), 'ondemand');
       stored = fresh;
     }
   }

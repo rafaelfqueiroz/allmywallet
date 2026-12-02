@@ -1,12 +1,24 @@
 import { logger } from '@/lib/logger';
+import type { Database } from '@/db/client';
 import { BusinessDate, type Clock } from '@/core/shared/clock';
 import { Quantity } from '@/core/shared/money';
-import type {
-  IndexSeriesCode,
-  IndexSeriesProvider,
-  IndexSeriesRepositoryPort,
-  QuoteProvider,
+import {
+  QuoteProviderErrorCode,
+  type BudgetCounterPort,
+  type IndexSeriesCode,
+  type IndexSeriesProvider,
+  type IndexSeriesRepositoryPort,
+  type QuoteProvider,
+  type QuoteRuntimeStatePort,
+  type TradingCalendar,
 } from '@/core/quotes/ports';
+import {
+  holdUntil,
+  isHoldActive,
+  quotaReportFromError,
+  retryAfterSecondsFromError,
+} from '@/core/quotes/quota-state';
+import { nextSessionOpen } from '@/core/quotes/trading-days';
 import { BcbSgsErrorCode, sgsRequestWindows } from '@/adapters/quotes/bcb-sgs';
 import {
   buildIndexSeriesProvider,
@@ -15,10 +27,17 @@ import {
 } from './composition';
 
 export interface BcbSyncDeps {
+  /** Where the counter and the runtime state live; the process-wide pool by default. */
+  readonly database: Database;
   readonly clock: Clock;
   readonly indexSeriesRepository: IndexSeriesRepositoryPort;
   readonly provider: IndexSeriesProvider;
   readonly quoteProvider: QuoteProvider;
+  readonly calendar: TradingCalendar;
+  /** BR-008-21: the IBOV request is counted like any other. */
+  readonly budgetCounter: BudgetCounterPort;
+  /** BR-008-27: a refusal hold in effect skips the fetch; a 429 here sets it. */
+  readonly runtimeState: QuoteRuntimeStatePort;
 }
 
 /**
@@ -48,11 +67,14 @@ const BACKFILL_START = BusinessDate.of('2000-01-01');
 const SGS_CODES: readonly IndexSeriesCode[] = ['CDI', 'IPCA', 'SELIC'];
 
 export async function handleBcbSync(overrides?: Partial<BcbSyncDeps>): Promise<void> {
-  const composition = buildQuotesComposition();
+  const composition = buildQuotesComposition(overrides?.database);
   const clock = overrides?.clock ?? composition.clock;
   const indexSeriesRepository =
     overrides?.indexSeriesRepository ?? composition.indexSeriesRepository;
   const provider = overrides?.provider ?? buildIndexSeriesProvider();
+  const calendar = overrides?.calendar ?? composition.calendar;
+  const budgetCounter = overrides?.budgetCounter ?? composition.budgetCounter;
+  const runtimeState = overrides?.runtimeState ?? composition.runtimeState;
 
   let totalPoints = 0;
   const failed: IndexSeriesCode[] = [];
@@ -84,24 +106,54 @@ export async function handleBcbSync(overrides?: Partial<BcbSyncDeps>): Promise<v
   // dispatch report: the spec's Description lists IBOV alongside the BCB
   // series but names no source for it, and no BR/AC in scope tests it
   // directly.
-  const quoteProvider = overrides?.quoteProvider ?? (await buildQuoteProvider());
-  const ibov = await quoteProvider.fetchQuote('^BVSP');
-  if (ibov.ok) {
-    // Money and Quantity are both plain-decimal wrappers over the same
-    // string representation (core/shared/money.ts) — round-tripping through
-    // the string, not a JS number, keeps AR-06 intact while converting
-    // between the two branded types.
-    await indexSeriesRepository.upsertPoints([
-      {
-        code: 'IBOV',
-        date: clock.today(),
-        value: Quantity.fromString(ibov.value.price.toString()),
-        source: ibov.value.source,
-      },
-    ]);
-    totalPoints += 1;
+  const quoteProvider = overrides?.quoteProvider ?? (await buildQuoteProvider(overrides?.database));
+  // SPEC-008 BR-008-27: a hold in effect means no quote request goes out — the
+  // IBOV point is skipped for today, not retried against a refusing provider.
+  const now = clock.now();
+  const heldUntil = await runtimeState.getHoldUntil();
+  if (isHoldActive(heldUntil, now)) {
+    logger.info(
+      { queue: 'bcb.sync', heldUntil: heldUntil?.toISOString() },
+      'bcb.sync: IBOV fetch skipped — quote requests held after a provider refusal',
+    );
   } else {
-    logger.warn({ queue: 'bcb.sync', err: ibov.error }, 'bcb.sync: IBOV fetch failed');
+    // SPEC-008 BR-008-21: every request sent counts against the window, the
+    // IBOV fetch included — counted before it is sent, so a refusal or a
+    // network error with no response is counted too.
+    await budgetCounter.increment(clock.today(), 'scheduled');
+    const ibov = await quoteProvider.fetchQuote('^BVSP');
+    if (ibov.ok) {
+      if (ibov.value.quota) {
+        await runtimeState.setProviderQuota({ ...ibov.value.quota, observedAt: now });
+      }
+      // Money and Quantity are both plain-decimal wrappers over the same
+      // string representation (core/shared/money.ts) — round-tripping through
+      // the string, not a JS number, keeps AR-06 intact while converting
+      // between the two branded types.
+      await indexSeriesRepository.upsertPoints([
+        {
+          code: 'IBOV',
+          date: clock.today(),
+          value: Quantity.fromString(ibov.value.price.toString()),
+          source: ibov.value.source,
+        },
+      ]);
+      totalPoints += 1;
+    } else {
+      const quota = quotaReportFromError(ibov.error);
+      if (quota) await runtimeState.setProviderQuota({ ...quota, observedAt: now });
+      if (ibov.error.code === QuoteProviderErrorCode.QUOTA_REFUSED) {
+        await runtimeState.setHoldUntil(
+          holdUntil(
+            now,
+            retryAfterSecondsFromError(ibov.error),
+            nextSessionOpen((date) => calendar.sessionFor(date), now, clock.today()),
+          ),
+          'SPEC-008 BR-008-27: the provider refused a request (HTTP 429); every quote request is held',
+        );
+      }
+      logger.warn({ queue: 'bcb.sync', err: ibov.error }, 'bcb.sync: IBOV fetch failed');
+    }
   }
 
   logger.info({ queue: 'bcb.sync', totalPoints, failed }, 'bcb.sync cycle complete');

@@ -1,14 +1,13 @@
-import { eq, and } from 'drizzle-orm';
 import { db as globalDb, type Database } from '@/db/client';
 import { env } from '@/lib/env';
 import { SystemClock } from '@/core/shared/clock';
 import { resolveConfig } from '@/config/resolve';
-import { registryEntry } from '@/config/registry';
-import { configOverrides } from '@/db/schema/config';
 import { DrizzleAssetCatalogRepository } from '@/adapters/db/asset-catalog-repository';
 import { DrizzleQuoteRepository } from '@/adapters/db/quote-repository';
 import { DrizzleIndexSeriesRepository } from '@/adapters/db/index-series-repository';
 import { DrizzleQuoteBudgetCounter } from '@/adapters/db/quote-budget-counter';
+import { DrizzleQuoteRuntimeState } from '@/adapters/db/quote-runtime-state';
+import { DrizzlePollingPriorityRepository } from '@/adapters/db/polling-priority-repository';
 import { B3TradingCalendar } from '@/adapters/calendar/b3-calendar';
 import { BrapiQuoteProvider } from '@/adapters/quotes/brapi';
 import { BcbSgsIndexSeriesProvider } from '@/adapters/quotes/bcb-sgs';
@@ -38,7 +37,18 @@ export function buildQuotesComposition(database: Database = globalDb) {
   const repository = new DrizzleQuoteRepository(database);
   const indexSeriesRepository = new DrizzleIndexSeriesRepository(database);
   const budgetCounter = new DrizzleQuoteBudgetCounter(database);
-  return { clock, calendar, catalog, repository, indexSeriesRepository, budgetCounter };
+  const runtimeState = new DrizzleQuoteRuntimeState(database);
+  const priority = new DrizzlePollingPriorityRepository(database);
+  return {
+    clock,
+    calendar,
+    catalog,
+    repository,
+    indexSeriesRepository,
+    budgetCounter,
+    runtimeState,
+    priority,
+  };
 }
 
 /**
@@ -90,55 +100,31 @@ export const OFFICIAL_CLOSE_SOURCE = 'b3_cotahist';
 
 export interface QuoteBudgetConfig {
   readonly cadenceMinutes: number;
-  readonly monthlyQuota: number;
+  readonly requestQuota: number;
+  readonly quotaWindowDays: number;
+  readonly intradayPollsPerAsset: number;
   readonly ondemandReservePct: number;
   readonly budgetAlertPct: number;
-  readonly degradationLadder: readonly number[];
 }
 
-/** Deployment-level resolution — no `userId`, so runtime-state (BR-008-22) wins over the operator default when one exists. */
+/** Deployment-level resolution — no `userId`. */
 export async function resolveQuoteBudgetConfig(
   database: Database = globalDb,
 ): Promise<QuoteBudgetConfig> {
-  const [cadence, quota, reservePct, alertPct, ladder] = await Promise.all([
+  const [cadence, quota, windowDays, polls, reservePct, alertPct] = await Promise.all([
     resolveConfig('quotes.cadence_minutes', { db: database }),
-    resolveConfig('quotes.monthly_quota', { db: database }),
+    resolveConfig('quotes.request_quota', { db: database }),
+    resolveConfig('quotes.quota_window_days', { db: database }),
+    resolveConfig('quotes.intraday_polls_per_asset', { db: database }),
     resolveConfig('quotes.ondemand_reserve_pct', { db: database }),
     resolveConfig('quotes.budget_alert_pct', { db: database }),
-    resolveConfig('quotes.degradation_ladder', { db: database }),
   ]);
   return {
     cadenceMinutes: cadence.value,
-    monthlyQuota: quota.value,
+    requestQuota: quota.value,
+    quotaWindowDays: windowDays.value,
+    intradayPollsPerAsset: polls.value,
     ondemandReservePct: reservePct.value,
     budgetAlertPct: alertPct.value,
-    degradationLadder: ladder.value,
   };
-}
-
-/**
- * BR-008-22/23: the operator's own `quotes.cadence_minutes` setting,
- * deliberately bypassing `runtime_state` — `resolveConfig` cannot answer
- * this (it prefers runtime by design, per BR-008-22's whole point), so
- * `budget.check` reads the deployment layer directly to decide whether a
- * degradation is still warranted or should be cleared.
- */
-export async function resolveOperatorCadenceMinutes(
-  database: Database = globalDb,
-): Promise<number> {
-  const [row] = await database
-    .select({ value: configOverrides.value })
-    .from(configOverrides)
-    .where(
-      and(
-        eq(configOverrides.key, 'quotes.cadence_minutes'),
-        eq(configOverrides.level, 'deployment'),
-      ),
-    );
-  const entry = registryEntry('quotes.cadence_minutes');
-  if (row) {
-    const parsed = entry.schema.safeParse(row.value);
-    if (parsed.success) return parsed.data;
-  }
-  return entry.default;
 }

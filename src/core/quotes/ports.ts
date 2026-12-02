@@ -144,11 +144,13 @@ export interface IndexSeriesRepositoryPort {
 }
 
 /**
- * BR-008-19/BR-008-20: a monthly, provider-wide counter partitioned into
- * 'scheduled' and 'ondemand' — the partition is what makes the reserve
+ * BR-008-19/BR-008-20/BR-008-21: a provider-wide request counter, **per
+ * calendar day** (`quote_budget_daily`), partitioned into 'scheduled' and
+ * 'ondemand' — the partition is what makes the reserve
  * (`quotes.ondemand_reserve_pct`) a real budget wall rather than a shared
- * pool a burst of searching could drain. Keyed by a `YYYY-MM` string in the
- * deployment's own clock, not the provider's.
+ * pool a burst of searching could drain. The provider's quota is a *rolling*
+ * window (BR-008-19), which a per-month key cannot express; a per-day key
+ * sums over any window. Keyed by the deployment's own business date.
  */
 export type BudgetKind = 'scheduled' | 'ondemand';
 
@@ -158,9 +160,60 @@ export interface BudgetUsage {
 }
 
 export interface BudgetCounterPort {
-  getUsage(yearMonth: string): Promise<BudgetUsage>;
-  /** AR-19: called once per successful provider request; a retried job must not double-count. */
-  increment(yearMonth: string, kind: BudgetKind): Promise<void>;
+  /** Sum over the inclusive range `[from, to]` — the rolling window (BR-008-19/21). */
+  usageBetween(from: BusinessDate, to: BusinessDate): Promise<BudgetUsage>;
+  /**
+   * BR-008-21: called once per request **sent**, accepted or refused — the
+   * provider counts a refused call against the window too. AR-19: one atomic
+   * increment in the database.
+   */
+  increment(date: BusinessDate, kind: BudgetKind): Promise<void>;
+}
+
+/**
+ * BR-008-19: the provider's own report of its quota, read off the headers of
+ * every response (`x-ratelimit-*`). A count, not money — a plain number is
+ * correct (AR-06). Each field is `undefined` when the header was absent or
+ * unreadable, never NaN.
+ */
+export interface ProviderQuotaReport {
+  readonly limit?: number;
+  readonly remaining?: number;
+  readonly window?: string;
+}
+
+/**
+ * BR-008-19/27 + BR-008-23: what the quote path remembers across a restart
+ * that is not operator configuration — the provider's last reported quota and
+ * the hold a refusal (HTTP 429) set. Runtime state (SPEC-002 BR-002-05/06),
+ * never `config_overrides`.
+ */
+export interface ProviderQuotaObservation extends ProviderQuotaReport {
+  readonly observedAt: Date;
+}
+
+export interface QuoteRuntimeStatePort {
+  /** BR-008-27: until when every quote request is held, or `null` when none is. */
+  getHoldUntil(): Promise<Date | null>;
+  setHoldUntil(until: Date, reason: string): Promise<void>;
+  clearHold(): Promise<void>;
+  getProviderQuota(): Promise<ProviderQuotaObservation | null>;
+  setProviderQuota(observation: ProviderQuotaObservation): Promise<void>;
+}
+
+/** One held asset, as the intraday ranking sees it (BR-008-22). */
+export interface PollingPriorityInput {
+  readonly assetId: AssetId;
+  readonly code: string;
+  /** An active, unmuted watch rule (SPEC-018) exists for it, in any tenant. */
+  readonly watched: boolean;
+  /** Position market value summed across every tenant; `null` when nothing prices the asset. */
+  readonly marketValue: Money | null;
+}
+
+/** BR-008-22: the facts the intraday ranking needs, gathered across tenants. */
+export interface PollingPriorityPort {
+  describe(assets: readonly Asset[]): Promise<readonly PollingPriorityInput[]>;
 }
 
 /** BR-008-17: on-demand lookups are rate-limited per user. */
@@ -187,7 +240,7 @@ export interface TradingCalendar {
   isSessionOpen(instant: Date): boolean;
   /** The regular (non-half) session length in minutes — cadence/budget arithmetic's input. */
   regularSessionMinutes(): number;
-  /** Number of trading days in the given `YYYY-MM` month — budget projection's input. */
+  /** Number of trading days in the given `YYYY-MM` month. */
   tradingDaysInMonth(yearMonth: string): number;
 }
 
@@ -197,6 +250,8 @@ export interface QuoteProviderResult {
   readonly quotedAt: Date;
   /** Names the active `quotes.provider` adapter — persisted so BR-008-04's delay-tier display can name it. */
   readonly source: string;
+  /** BR-008-19: the provider's own quota report on this response, when it sent one. */
+  readonly quota?: ProviderQuotaReport;
 }
 
 export const QuoteProviderErrorCode = {
@@ -204,6 +259,12 @@ export const QuoteProviderErrorCode = {
   NOT_FOUND: 'QUOTE_PROVIDER_NOT_FOUND',
   /** BR-008-27: a transient failure — retried with backoff by the caller, not looped here. */
   UNAVAILABLE: 'QUOTE_PROVIDER_UNAVAILABLE',
+  /**
+   * BR-008-27: HTTP 429 — the plan's quota refused the request. Not a fault to
+   * retry: it holds every quote request until `retryAfterSeconds` has passed.
+   * The error details carry `retryAfterSeconds` and `quota` when sent.
+   */
+  QUOTA_REFUSED: 'QUOTE_PROVIDER_QUOTA_REFUSED',
 } as const;
 export type QuoteProviderErrorCode =
   (typeof QuoteProviderErrorCode)[keyof typeof QuoteProviderErrorCode];

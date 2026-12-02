@@ -1,27 +1,27 @@
 import { db as globalDb, type Database } from '@/db/client';
 import { logger } from '@/lib/logger';
-import { setRuntimeState, clearRuntimeState, getRuntimeStateRow } from '@/config/runtime-state';
+import { clearRuntimeState, getRuntimeStateRow } from '@/config/runtime-state';
 import { evaluateBudget } from '@/core/quotes/evaluate-budget';
+import { planIntraday } from '@/core/quotes/intraday-plan';
+import { INDEX_CALLS_PER_DAY } from '@/core/quotes/budget';
 import { computePollingSet } from '@/core/quotes/polling-set';
+import { rankPollingSet } from '@/core/quotes/polling-priority';
+import { addDays, countTradingDays } from '@/core/quotes/trading-days';
 import { DrizzleHeldAssetsRepository } from '@/adapters/db/held-assets-repository';
 import type {
   AssetCatalogPort,
   BudgetCounterPort,
   Clock,
   HeldAssetsPort,
+  PollingPriorityPort,
   TradingCalendar,
 } from '@/core/quotes/ports';
-import {
-  buildQuotesComposition,
-  resolveOperatorCadenceMinutes,
-  resolveQuoteBudgetConfig,
-} from './composition';
+import { buildQuotesComposition, resolveQuoteBudgetConfig } from './composition';
 
 /**
  * Same DI seam as `QuotesHandlerDeps` (quotes.ts) — real by default,
  * overridable for integration tests. `database` is what config resolution
- * (`resolveQuoteBudgetConfig`, `resolveOperatorCadenceMinutes`) and the
- * `runtime_state` read/write below run against — see quotes.ts's doc
+ * and the `runtime_state` read/write below run against — see quotes.ts's doc
  * comment on why it is separate from `budgetCounter`/`catalog`.
  */
 export interface BudgetHandlerDeps {
@@ -31,22 +31,24 @@ export interface BudgetHandlerDeps {
   readonly catalog: AssetCatalogPort;
   readonly budgetCounter: BudgetCounterPort;
   readonly heldAssets: HeldAssetsPort;
+  readonly priority: PollingPriorityPort;
 }
 
 /**
  * SPEC-008 `budget.check` — BR-008-21/22/23. The pure decision lives in
- * `core/quotes/evaluate-budget.ts`; this handler owns the I/O: reading
- * config and the usage counter, and — the part that makes BR-008-22 real —
- * writing a cadence *adjustment* to `runtime_state`
- * (`@/config/runtime-state`), never to `config_overrides`
- * (`@/config/resolve`'s `setConfigValue`, the operator/user path).
+ * `core/quotes/evaluate-budget.ts` and `intraday-plan.ts`; this handler owns
+ * the I/O: reading config and the rolling-window counter, and raising the two
+ * operator alerts as structured warnings (the operator-facing channel this
+ * project has — ARCHITECTURE §12):
  *
- * BR-008-23/DL-002-02: this is what makes a system degradation
- * distinguishable from an operator setting and survivable across a deploy —
- * `resolveConfig` (used by every other reader, including the poll handler)
- * checks `runtime_state` first, ahead of `config_overrides`, so the
- * degraded cadence takes effect immediately without a `config.set` audit
- * entry that would make it look intentional.
+ *   - BR-008-21: consumption of the rolling window crossed the alert threshold.
+ *   - BR-008-22: the intraday set is smaller than the polling set — the signal
+ *     to consider a paid tier.
+ *
+ * It no longer degrades the cadence (the ladder is gone, #271): the budget
+ * decides which assets get intraday quotes, not how often all of them do. A
+ * `quotes.cadence_minutes` row the old ladder left in `runtime_state` would
+ * override operator config forever, so this clears it.
  */
 export async function handleBudgetCheck(overrides?: Partial<BudgetHandlerDeps>): Promise<void> {
   const database = overrides?.database ?? globalDb;
@@ -56,72 +58,79 @@ export async function handleBudgetCheck(overrides?: Partial<BudgetHandlerDeps>):
   const catalog = overrides?.catalog ?? composition.catalog;
   const budgetCounter = overrides?.budgetCounter ?? composition.budgetCounter;
   const heldAssets = overrides?.heldAssets ?? new DrizzleHeldAssetsRepository(database);
+  const priority = overrides?.priority ?? composition.priority;
   const config = await resolveQuoteBudgetConfig(database);
 
-  const yearMonth = clock.today().slice(0, 7);
-  const usage = await budgetCounter.getUsage(yearMonth);
+  const today = clock.today();
+  const isTradingDay = (date: typeof today) => calendar.isTradingDay(date);
+  const windowStart = addDays(today, -(config.quotaWindowDays - 1));
+  const usage = await budgetCounter.usageBetween(windowStart, today);
+  const beforeToday = await budgetCounter.usageBetween(windowStart, addDays(today, -1));
 
-  const pollingSet = await computePollingSet({ heldAssets, catalog });
+  const pollingSetAssets = await catalog.findByIds(
+    await computePollingSet({ heldAssets, catalog }),
+  );
+  const ranked = rankPollingSet(await priority.describe(pollingSetAssets));
+  const tradingDaysInWindow = countTradingDays(isTradingDay, today, config.quotaWindowDays);
 
-  const [year, month] = yearMonth.split('-');
-  const daysInMonth = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
-  const dayOfMonth = Number(clock.today().slice(8, 10));
+  const plan = planIntraday({
+    requestQuota: config.requestQuota,
+    ondemandReservePct: config.ondemandReservePct,
+    tradingDaysInWindow,
+    usedInWindowBeforeToday: beforeToday.scheduled,
+    usedToday: 0,
+    providerRemaining: null,
+    pollsPerAsset: config.intradayPollsPerAsset,
+    sessionMinutes: calendar.regularSessionMinutes(),
+    cadenceFloorMinutes: config.cadenceMinutes,
+    indexCallsPerDay: INDEX_CALLS_PER_DAY,
+    rankedAssetIds: ranked,
+  });
 
   const evaluation = evaluateBudget({
     usage,
-    monthlyQuota: config.monthlyQuota,
-    ondemandReservePct: config.ondemandReservePct,
+    requestQuota: config.requestQuota,
     budgetAlertPct: config.budgetAlertPct,
-    ladder: config.degradationLadder,
-    distinctHeldAssetCount: pollingSet.length,
-    sessionMinutes: calendar.regularSessionMinutes(),
-    tradingDaysInMonth: calendar.tradingDaysInMonth(yearMonth),
-    dayOfMonth,
-    daysInMonth,
+    tradingDaysElapsed: countTradingDays(isTradingDay, windowStart, config.quotaWindowDays),
+    tradingDaysInWindow,
+    intradaySetSize: plan.intradaySetSize,
+    pollingSetSize: ranked.length,
   });
 
   if (evaluation.alertCrossed) {
-    // BR-008-21: "operators alerted" — realised as a structured warning log,
-    // the operator-facing channel this project has today (ARCHITECTURE §12,
-    // Sentry/Uptime Kuma for M0-M4; no paging system exists to page yet).
     logger.warn(
       {
         queue: 'budget.check',
         consumptionPct: evaluation.consumptionPct,
-        projectedMonthEndUsage: evaluation.projectedMonthEndUsage,
-        monthlyQuota: config.monthlyQuota,
+        projectedWindowUsage: evaluation.projectedWindowUsage,
+        requestQuota: config.requestQuota,
+        windowDays: config.quotaWindowDays,
       },
       'SPEC-008 BR-008-21: quote budget alert threshold crossed',
     );
   }
 
-  // BR-008-22/23: compared against the operator's own setting, bypassing any
-  // active runtime override — this is what lets the handler tell "still
-  // degraded" from "no longer needed" rather than chasing its own tail.
-  const operatorCadenceMinutes = await resolveOperatorCadenceMinutes(database);
-  const existingOverride = await getRuntimeStateRow(database, 'quotes.cadence_minutes');
+  if (evaluation.intradaySetShort) {
+    logger.warn(
+      {
+        queue: 'budget.check',
+        intradaySetSize: plan.intradaySetSize,
+        pollingSetSize: ranked.length,
+        dailyAllowance: plan.dailyAllowance,
+      },
+      'SPEC-008 BR-008-22: the intraday set is smaller than the polling set; consider a paid tier',
+    );
+  }
 
-  if (evaluation.recommendedCadenceMinutes > operatorCadenceMinutes) {
-    if (existingOverride?.value !== evaluation.recommendedCadenceMinutes) {
-      await setRuntimeState(
-        database,
-        'quotes.cadence_minutes',
-        evaluation.recommendedCadenceMinutes,
-        `BR-008-22: ${pollingSet.length} distinct held assets outgrow the operator-configured ${operatorCadenceMinutes}-minute cadence under the current quota; degraded automatically.`,
-      );
-      logger.warn(
-        { queue: 'budget.check', newCadenceMinutes: evaluation.recommendedCadenceMinutes },
-        'SPEC-008 BR-008-22: quote cadence degraded automatically',
-      );
-    }
-  } else if (existingOverride) {
-    // The universe (or usage) shrank back to where the operator's own
-    // cadence is affordable again — clear the runtime override rather than
-    // leaving a stale degradation in place forever.
+  // #271: the ladder wrote `quotes.cadence_minutes` here; `resolveConfig` reads
+  // runtime state ahead of operator config, so a leftover row would hold the
+  // poller at a stale cadence indefinitely.
+  const legacyOverride = await getRuntimeStateRow(database, 'quotes.cadence_minutes');
+  if (legacyOverride) {
     await clearRuntimeState(database, 'quotes.cadence_minutes');
     logger.info(
       { queue: 'budget.check' },
-      'SPEC-008 BR-008-22: quote cadence degradation cleared — usage back within budget',
+      'SPEC-008 BR-008-22: cleared the legacy cadence degradation; the budget now selects assets, not cadence',
     );
   }
 }
