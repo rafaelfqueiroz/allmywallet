@@ -160,3 +160,29 @@ export const quoteBudgetUsage = pgTable(
     check('quote_budget_usage_kind_check', sql`${table.kind} IN ('scheduled', 'ondemand')`),
   ],
 );
+
+/**
+ * SPEC-008 BR-008-19 / BR-008-21 (amended 2026-12-02, #271): the provider's
+ * quota is 1,000 requests per rolling 30 days, and every request sent
+ * (accepted or refused) counts. `quote_budget_usage` is a per-calendar-month
+ * counter and cannot answer "how many in the last 30 days" or "how many
+ * today", so this table keeps one row per America/Sao_Paulo business date and
+ * kind, from which any window is a SUM. Expand-only: `quote_budget_usage` is
+ * left in place and untouched so the previous image keeps working after a
+ * rollback (AR-69). Holds counts only — no personal data — so it is declared
+ * shared, the same reasoning as `quote_budget_usage` and `runtime_state`
+ * (`src/db/shared-tables.ts`, AR-15).
+ */
+export const quoteBudgetDaily = pgTable(
+  'quote_budget_daily',
+  {
+    date: date('date').notNull(),
+    kind: text('kind').notNull(),
+    count: integer('count').notNull().default(0),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.date, table.kind] }),
+    check('quote_budget_daily_kind_check', sql`${table.kind} IN ('scheduled', 'ondemand')`),
+  ],
+);
