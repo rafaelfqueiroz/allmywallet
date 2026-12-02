@@ -1,4 +1,3 @@
-import { PROVIDER_DELAY_MINUTES } from '@/core/quotes/intraday-plan';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { Upload } from 'lucide-react';
@@ -221,7 +220,7 @@ function freshnessLine(
         : t('freshness.quotedAt', { timestamp: formatDateTime(freshness.quotedAt) }),
     t('freshness.delay', {
       minutes: freshness.updateEveryMinutes,
-      providerDelay: PROVIDER_DELAY_MINUTES,
+      providerDelay: freshness.providerDelayMinutes,
     }),
     freshness.lastImportAt === null
       ? t('freshness.neverImported')

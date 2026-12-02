@@ -1,3 +1,4 @@
+import { PROVIDER_DELAY_MINUTES } from '@/core/quotes/intraday-plan';
 import { BusinessDate } from '@/core/shared/clock';
 import type { AssetId, ImportBatchId } from '@/core/shared/ids';
 import type { Money, Quantity } from '@/core/shared/money';
@@ -305,6 +306,8 @@ export interface DashboardFreshness {
   readonly quotedAt: Date | null;
   /** BR-008-04's tier, in plain minutes: how often an intraday-set quote is refreshed (SPEC-008 BR-008-22). */
   readonly updateEveryMinutes: number;
+  /** BR-008-01 — the provider's own quote delay, stated beside the update interval (a tier fact, not a setting). */
+  readonly providerDelayMinutes: number;
   /** BR-008-24 — the scope's newest official close when it is later than its newest intraday quote; the header names it instead of `quotedAt`. */
   readonly officialCloseAt: BusinessDate | null;
   /** BR-005-27 — when custody data was last imported. `null` before the first import. */
@@ -794,6 +797,7 @@ export function buildDashboardSummary(input: DashboardSummaryInput): DashboardSu
       valuationAsOf: input.query.asOf,
       quotedAt: input.quotedAt,
       updateEveryMinutes: input.updateEveryMinutes,
+      providerDelayMinutes: PROVIDER_DELAY_MINUTES,
       officialCloseAt: input.officialCloseAt ?? null,
       lastImportAt: input.lastImportAt,
       daysSinceImport: daysSinceImport(input.lastImportAt, input.today),
