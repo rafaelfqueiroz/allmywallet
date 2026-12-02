@@ -99,10 +99,18 @@ export interface PriceFreshness {
   /** The resolved `quotes.cadence_minutes` (SPEC-002), including a runtime degradation. */
   readonly cadenceMinutes: number;
   readonly now: Date;
+  /**
+   * SPEC-008 BR-008-24 (#271): the holding is priced at its latest official
+   * close, current as of the previous trading day — the stated tier of an
+   * asset outside the intraday set. It is not stale however old its
+   * `latest_quotes` row is, because that row is not what prices it.
+   */
+  readonly pricedAtOfficialClose?: boolean;
 }
 
 export function isPriceUsable(freshness: PriceFreshness): boolean {
   if (freshness.priceUnavailable) return false;
+  if (freshness.pricedAtOfficialClose === true) return true;
   if (freshness.fetchedAt === null) return !freshness.sessionOpen;
   return !isQuoteStale(
     freshness.sessionOpen,

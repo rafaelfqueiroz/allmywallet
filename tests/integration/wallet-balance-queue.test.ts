@@ -1,9 +1,11 @@
 import { Pool } from 'pg';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UserId, WalletId, type AssetId } from '@/core/shared/ids';
 import { walletsNeedingAttention } from '@/core/wallets/balance';
 import { DriftUnavailableReason } from '@/core/wallets/drift';
 import { loadWalletBalances } from '@/app/(app)/wallets/balance-data';
+import { DrizzleReportDataPort } from '@/app/(app)/reports/data';
+import { withTenant } from '@/db/tenant';
 import { applyMigrations, startTestDatabase, type TestDatabase } from '../support/postgres';
 import { resetLedger, resetUsers, resetWallets } from '../support/reset';
 import { seedAsset } from '../support/ledger-fixtures';
@@ -60,7 +62,7 @@ describe('SPEC-017 — the balance loader and the "Needs attention" queue (integ
   beforeEach(async () => {
     await pool.query('TRUNCATE wallet_targets, wallet_allocations, wallets CASCADE');
     await pool.query('DELETE FROM positions WHERE user_id = $1', [userId]);
-    await pool.query('TRUNCATE latest_quotes CASCADE');
+    await pool.query('TRUNCATE latest_quotes, price_quotes CASCADE');
     await pool.query('DELETE FROM config_overrides WHERE user_id = $1', [userId]);
   });
 
@@ -202,6 +204,103 @@ describe('SPEC-017 — the balance loader and the "Needs attention" queue (integ
     // appear, and the reason the refusal propagates to the denominator.
     expect(balance?.outOfBalance).toBe(false);
     expect(walletsNeedingAttention(balances)).toEqual([]);
+  });
+
+  /**
+   * SPEC-008 BR-008-24 (#271) — an asset outside the intraday set keeps a
+   * weeks-old `latest_quotes` row while COTAHIST keeps publishing its close.
+   * Valuation prices it at the close; the drift judgement must not call that
+   * price stale because of the old row. "Now" is pinned to a Wednesday at 11:00
+   * São Paulo, mid-session, so a stale `fetched_at` would otherwise decide.
+   */
+  describe('an asset priced at its latest official close (BR-008-24)', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function seedOldQuote(assetId: AssetId, price: string) {
+      await pool.query(
+        `INSERT INTO latest_quotes (asset_id, price, quoted_at, fetched_at, source)
+         VALUES ($1, $2, '2026-11-20T17:00:00Z', '2026-11-20T17:05:00Z', 'test')`,
+        [assetId, price],
+      );
+    }
+
+    async function seedClose(assetId: AssetId, date: string, close: string) {
+      await pool.query(
+        `INSERT INTO price_quotes (asset_id, date, close, source) VALUES ($1, $2, $3, 'b3_cotahist')`,
+        [assetId, date, close],
+      );
+    }
+
+    async function seedTwoAssetWallet() {
+      await seedPosition(petr4, '100', '30');
+      await seedPosition(vale3, '100', '5');
+      await seedOldQuote(petr4, '80');
+      await seedOldQuote(vale3, '8');
+      await seedWallet('equal_weight', [
+        [petr4, '100'],
+        [vale3, '100'],
+      ]);
+    }
+
+    it('a close from the previous trading day makes the price usable, whatever the old quote says', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-02T14:00:00Z') });
+      await seedTwoAssetWallet();
+      await seedClose(petr4, '2026-12-01', '90');
+      await seedClose(vale3, '2026-12-01', '10');
+
+      const { balances } = await loadWalletBalances(userId);
+      const balance = balances.find((row) => row.walletId === walletId);
+
+      expect(balance?.unavailableReason).toBeNull();
+      // Valued at the closes, 100 × 90 and 100 × 10 — not the November quotes.
+      expect(balance?.targetedValue.toString()).toBe('10000');
+    });
+
+    it('the reports stamp is the newer of the quote and the close, never the old quote alone', async () => {
+      await seedOldQuote(petr4, '80');
+      await seedClose(petr4, '2026-12-01', '90');
+      const stamp = (ids: AssetId[]) =>
+        withTenant(userId, (tx) => new DrizzleReportDataPort(tx, userId).latestQuoteAt(ids));
+
+      // The 1st's close (session ends 17:00 São Paulo = 20:00Z) is newer than the Nov 20 quote.
+      expect((await stamp([petr4]))?.toISOString()).toBe('2026-12-01T20:00:00.000Z');
+
+      // A quote from a later day than the close keeps the quote's own instant.
+      await pool.query(
+        `UPDATE latest_quotes SET quoted_at = '2026-12-02T14:00:00Z' WHERE asset_id = $1`,
+        [petr4],
+      );
+      expect((await stamp([petr4]))?.toISOString()).toBe('2026-12-02T14:00:00.000Z');
+
+      // The freshest across assets: an asset with only a quote does not drag it back.
+      await seedOldQuote(vale3, '8');
+      expect((await stamp([petr4, vale3]))?.toISOString()).toBe('2026-12-02T14:00:00.000Z');
+      expect(await stamp([])).toBeNull();
+    });
+
+    it('control: with no newer close the old quote is stale in-session and the drift is unavailable', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-02T14:00:00Z') });
+      await seedTwoAssetWallet();
+
+      const { balances } = await loadWalletBalances(userId);
+      const balance = balances.find((row) => row.walletId === walletId);
+
+      expect(balance?.unavailableReason).toBe(DriftUnavailableReason.PRICE_UNUSABLE);
+    });
+
+    it('a close older than the previous trading day does not pass for a current price', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-02T14:00:00Z') });
+      await seedTwoAssetWallet();
+      await seedClose(petr4, '2026-11-25', '90');
+      await seedClose(vale3, '2026-11-25', '10');
+
+      const { balances } = await loadWalletBalances(userId);
+      const balance = balances.find((row) => row.walletId === walletId);
+
+      expect(balance?.unavailableReason).toBe(DriftUnavailableReason.PRICE_UNUSABLE);
+    });
   });
 
   /**

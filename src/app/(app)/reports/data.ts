@@ -1,10 +1,5 @@
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
-import {
-  SystemClock,
-  businessDateInSaoPaulo,
-  type BusinessDate,
-  type Clock,
-} from '@/core/shared/clock';
+import { SystemClock, businessDateInSaoPaulo, BusinessDate, type Clock } from '@/core/shared/clock';
 import { AssetId, InstitutionId, WalletId, type UserId } from '@/core/shared/ids';
 import { Money, Quantity, sumQuantity } from '@/core/shared/money';
 import type { Transaction } from '@/core/ledger/transaction';
@@ -40,7 +35,8 @@ import { listCloseGapDatesForTenant } from '@/adapters/db/close-gap-repository';
 import type { AssetClass } from '@/core/quotes/ports';
 import { db } from '@/db/client';
 import { assets, institutions } from '@/db/schema/assets';
-import { latestQuotes } from '@/db/schema/market';
+import { latestQuotes, priceQuotes } from '@/db/schema/market';
+import { officialCloseIsShown } from '@/core/quotes/price-tier';
 import { positions } from '@/db/schema/positions';
 import { importBatches, transactions } from '@/db/schema/transactions';
 import { dailyValuationSnapshots } from '@/db/schema/valuation';
@@ -542,13 +538,42 @@ export class DrizzleReportDataPort implements ReportDataPort {
    */
   async latestQuoteAt(assetIds: readonly AssetId[]): Promise<Date | null> {
     if (assetIds.length === 0) return null;
-    const rows = await db
-      .select({ quotedAt: latestQuotes.quotedAt })
+    const quotes = await db
+      .select({ assetId: latestQuotes.assetId, quotedAt: latestQuotes.quotedAt })
       .from(latestQuotes)
-      .where(inArray(latestQuotes.assetId, [...assetIds]))
-      .orderBy(desc(latestQuotes.quotedAt))
-      .limit(1);
-    return rows[0]?.quotedAt ?? null;
+      .where(inArray(latestQuotes.assetId, [...assetIds]));
+    const closes = await db
+      .selectDistinctOn([priceQuotes.assetId], {
+        assetId: priceQuotes.assetId,
+        date: priceQuotes.date,
+      })
+      .from(priceQuotes)
+      .where(inArray(priceQuotes.assetId, [...assetIds]))
+      .orderBy(priceQuotes.assetId, desc(priceQuotes.date));
+
+    /*
+     * SPEC-008 BR-008-24 (#271): per asset, the newer of the intraday quote and
+     * the latest official close — by the rule valuation prices by, so the
+     * stamp never names a quote the figure beside it is not using. An asset
+     * outside the intraday set keeps a weeks-old `latest_quotes` row while
+     * COTAHIST keeps publishing its close; stamping the portfolio with that
+     * row would say it is weeks behind when it is not. The close's instant is
+     * that day's session close.
+     */
+    const calendar = new B3TradingCalendar();
+    const quoteBy = new Map(quotes.map((row) => [row.assetId, row.quotedAt]));
+    const closeBy = new Map(closes.map((row) => [row.assetId, BusinessDate.of(row.date)]));
+    let freshest: Date | null = null;
+    for (const assetId of new Set([...quoteBy.keys(), ...closeBy.keys()])) {
+      const quotedAt = quoteBy.get(assetId) ?? null;
+      const closeDate = closeBy.get(assetId) ?? null;
+      const shown =
+        closeDate !== null && officialCloseIsShown(quotedAt, closeDate)
+          ? (calendar.sessionFor(closeDate)?.closeUtc ?? new Date(`${closeDate}T20:00:00Z`))
+          : quotedAt;
+      if (shown !== null && (freshest === null || shown > freshest)) freshest = shown;
+    }
+    return freshest;
   }
 
   /**

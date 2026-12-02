@@ -5,7 +5,8 @@ import { users } from '@/db/schema/users';
 import { positions } from '@/db/schema/positions';
 import { opportunityRules } from '@/db/schema/opportunity';
 import { latestQuotes, priceQuotes } from '@/db/schema/market';
-import { businessDateInSaoPaulo } from '@/core/shared/clock';
+import { BusinessDate } from '@/core/shared/clock';
+import { officialCloseIsShown } from '@/core/quotes/price-tier';
 import { Money } from '@/core/shared/money';
 import { UserId } from '@/core/shared/ids';
 import type { Asset, PollingPriorityInput, PollingPriorityPort } from '@/core/quotes/ports';
@@ -115,7 +116,8 @@ export class DrizzlePollingPriorityRepository implements PollingPriorityPort {
   ): Money | null {
     if (quote === undefined) return close?.close ?? null;
     if (close === undefined) return quote.price;
-    // AR-29: the quote's São Paulo day, as valuation resolves it.
-    return businessDateInSaoPaulo(quote.quotedAt) > close.date ? quote.price : close.close;
+    return officialCloseIsShown(quote.quotedAt, BusinessDate.of(close.date))
+      ? close.close
+      : quote.price;
   }
 }

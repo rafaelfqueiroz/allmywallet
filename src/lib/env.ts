@@ -96,8 +96,8 @@ const envSchema = z.object({
   EMAIL_FROM: z.string().min(3).optional(),
 
   /**
-   * SPEC-008 BR-008-01 (#151) — brapi's API token. The PRD's 15,000
-   * requests/month is brapi's *authenticated* free plan; without a token brapi
+   * SPEC-008 BR-008-01 (#151) — brapi's API token. brapi's *authenticated*
+   * free plan (1,000 requests per rolling 30 days, `quotes.request_quota`); without a token brapi
    * answers only its public test tickers, and every other asset stays valued
    * at cost. A secret, so here rather than in the registry (AR-43).
    *

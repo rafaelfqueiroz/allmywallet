@@ -67,13 +67,11 @@ describe('BrapiQuoteProvider (SPEC-008 BR-008-01/19/26)', () => {
   });
 
   it('#151: sends the token as a Bearer header and never as a query parameter', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue({
-        status: 200,
-        headers: new Headers(),
-        text: () => Promise.resolve(RECORDED_QUOTE_RESPONSE),
-      });
+    const fetchMock = vi.fn().mockResolvedValue({
+      status: 200,
+      headers: new Headers(),
+      text: () => Promise.resolve(RECORDED_QUOTE_RESPONSE),
+    });
     vi.stubGlobal('fetch', fetchMock);
     const provider = new BrapiQuoteProvider({ source: 'brapi_free', apiToken: 'tok' });
 
@@ -85,13 +83,11 @@ describe('BrapiQuoteProvider (SPEC-008 BR-008-01/19/26)', () => {
   });
 
   it('#151: without a token no Authorization header is sent', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue({
-        status: 200,
-        headers: new Headers(),
-        text: () => Promise.resolve(RECORDED_QUOTE_RESPONSE),
-      });
+    const fetchMock = vi.fn().mockResolvedValue({
+      status: 200,
+      headers: new Headers(),
+      text: () => Promise.resolve(RECORDED_QUOTE_RESPONSE),
+    });
     vi.stubGlobal('fetch', fetchMock);
     const provider = new BrapiQuoteProvider({ source: 'brapi_free' });
 
