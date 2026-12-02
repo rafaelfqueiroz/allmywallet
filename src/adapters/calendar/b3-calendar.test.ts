@@ -6,7 +6,7 @@ import { B3TradingCalendar } from './b3-calendar';
  * AR-18 / BR-008-06: the trading-calendar check lives in the handler because
  * cron cannot express B3 holidays or half-sessions. That makes this adapter the
  * thing standing between the scheduler and a month's worth of wasted requests
- * against a 15,000-call ceiling — and the free tier has no allowance for a
+ * against a 1,000-call ceiling — and the free tier has no allowance for a
  * calendar that quietly says "yes" on Carnaval.
  *
  * Every expected value here is a real B3 date, not a value read back from the
@@ -38,10 +38,45 @@ describe('B3TradingCalendar — trading days', () => {
     expect(calendar.isTradingDay(on('2026-12-31'))).toBe(false);
   });
 
-  it('advertises complete data only for the authoritative year', () => {
+  it('advertises complete data only for the years it carries', () => {
     expect(calendar.hasCompleteDataFor(on('2026-01-01'))).toBe(true);
+    expect(calendar.hasCompleteDataFor(on('2027-12-31'))).toBe(true);
     expect(calendar.hasCompleteDataFor(on('2025-12-31'))).toBe(false);
-    expect(calendar.hasCompleteDataFor(on('2027-01-01'))).toBe(false);
+    expect(calendar.hasCompleteDataFor(on('2028-01-03'))).toBe(false);
+  });
+
+  /** B3's ofício circular of 2026-11-17 — the twelve weekday closures of 2027. */
+  it('2027: closes on exactly B3’s twelve published weekday holidays', () => {
+    const holidays = [
+      '2027-01-01',
+      '2027-02-08',
+      '2027-02-09',
+      '2027-03-26',
+      '2027-04-21',
+      '2027-05-27',
+      '2027-09-07',
+      '2027-10-12',
+      '2027-11-02',
+      '2027-11-15',
+      '2027-12-24',
+      '2027-12-31',
+    ];
+    for (const date of holidays) expect(calendar.isTradingDay(on(date))).toBe(false);
+    // Hand-counted: 2027 has 261 weekdays (Jan 1 is a Friday; 52 weeks + 1 day),
+    // minus 12 closures = 249 trading days.
+    let trading = 0;
+    for (let month = 1; month <= 12; month += 1) {
+      trading += calendar.tradingDaysInMonth(`2027-${String(month).padStart(2, '0')}`);
+    }
+    expect(trading).toBe(249);
+  });
+
+  it('2027: Saturday holidays cost no weekday, and São Paulo’s own holidays are trading days', () => {
+    expect(calendar.isTradingDay(on('2027-05-01'))).toBe(false); // Saturday anyway
+    expect(calendar.isTradingDay(on('2027-12-25'))).toBe(false); // Saturday anyway
+    expect(calendar.isTradingDay(on('2027-11-20'))).toBe(false); // Saturday anyway
+    expect(calendar.isTradingDay(on('2027-01-25'))).toBe(true); // São Paulo anniversary
+    expect(calendar.isTradingDay(on('2027-07-09'))).toBe(true); // Revolução Constitucionalista
   });
 
   it('computes the weekday independently of the host timezone', () => {
@@ -61,6 +96,28 @@ describe('B3TradingCalendar — sessions', () => {
     expect(session?.openUtc.toISOString()).toBe('2026-03-16T13:00:00.000Z');
     expect(session?.closeUtc.toISOString()).toBe('2026-03-16T20:00:00.000Z');
     expect(session?.isHalfSession).toBe(false);
+  });
+
+  it('2027: Ash Wednesday opens at 13:00 and closes as usual; the day after is regular', () => {
+    const session = calendar.sessionFor(on('2027-02-10'));
+    expect(session?.openUtc.toISOString()).toBe('2027-02-10T16:00:00.000Z'); // 13:00 local
+    expect(session?.closeUtc.toISOString()).toBe('2027-02-10T20:00:00.000Z');
+    expect(session?.isHalfSession).toBe(true);
+    expect(calendar.sessionFor(on('2027-02-11'))?.openUtc.toISOString()).toBe(
+      '2027-02-11T13:00:00.000Z',
+    );
+    // The session is not open in the morning of Ash Wednesday.
+    expect(calendar.isSessionOpen(new Date('2027-02-10T15:30:00Z'))).toBe(false);
+    expect(calendar.isSessionOpen(new Date('2027-02-10T16:00:00Z'))).toBe(true);
+  });
+
+  it('fails closed for a year with no data: no session, so nothing is polled', () => {
+    // 2028-03-15 is a Wednesday with no holiday data behind it.
+    expect(calendar.sessionFor(on('2028-03-15'))).toBeUndefined();
+    expect(calendar.isSessionOpen(new Date('2028-03-15T16:00:00Z'))).toBe(false);
+    expect(calendar.isSessionOpen(new Date('2025-03-12T16:00:00Z'))).toBe(false);
+    // ...while the weekday fallback the allowance arithmetic relies on stays.
+    expect(calendar.isTradingDay(on('2028-03-15'))).toBe(true);
   });
 
   it('has no session at all on a non-trading day', () => {

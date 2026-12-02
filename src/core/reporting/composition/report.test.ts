@@ -1,3 +1,4 @@
+import { BusinessDate } from '@/core/shared/clock';
 import { describe, expect, it } from 'vitest';
 import type { AssetClass } from '@/core/quotes/ports';
 import { Money } from '@/core/shared/money';
@@ -543,5 +544,18 @@ describe('SPEC-015 AC — BR-015-13: quote freshness', () => {
     // SPEC-008 BR-008-04: the tier is stated so the product never implies
     // real-time.
     expect(report.quotes.updateEveryMinutes).toBe(30);
+    expect(report.quotes.officialCloseAt).toBeNull();
+  });
+
+  it('BR-008-24: names the official close tier when the loader found one', async () => {
+    const result = await query('asset', { kind: 'portfolio' });
+    const report = buildCompositionReport({
+      query: result,
+      thresholdPct: 20,
+      quotedAt: new Date('2026-08-10T17:30:00Z'),
+      updateEveryMinutes: 140,
+      officialCloseAt: BusinessDate.of('2026-08-13'),
+    });
+    expect(report.quotes.officialCloseAt).toBe('2026-08-13');
   });
 });

@@ -4,6 +4,8 @@ import {
   B3_CALENDAR_YEARS,
   B3_HALF_SESSIONS,
   B3_HOLIDAYS,
+  B3_LATE_OPEN_SESSIONS,
+  LATE_OPEN,
   HALF_SESSION_CLOSE,
   REGULAR_SESSION,
 } from './b3-calendar-data';
@@ -49,11 +51,23 @@ export class B3TradingCalendar implements TradingCalendar {
     return !isWeekend(date) && !B3_HOLIDAYS.includes(date);
   }
 
+  /**
+   * SPEC-008 BR-008-06 (#271): **fails closed for a year with no data.** Holiday
+   * data covers only `B3_CALENDAR_YEARS`; for any other year `isTradingDay`
+   * would call every weekday a session, and a poller running on that would
+   * spend the quota on holidays. No session is reported, so no scheduled
+   * request is sent, until the year is added. `isTradingDay` itself keeps its
+   * weekday fallback — historical valuation and the allowance arithmetic
+   * (`countTradingDays`, where over-counting errs towards a smaller daily
+   * allowance) depend on it.
+   */
   sessionFor(date: BusinessDate): TradingSession | undefined {
+    if (!this.hasCompleteDataFor(date)) return undefined;
     if (!this.isTradingDay(date)) return undefined;
-    const isHalfSession = B3_HALF_SESSIONS.includes(date);
-    const openUtc = localTimeToUtc(date, REGULAR_SESSION.openHour, REGULAR_SESSION.openMinute);
-    const closeUtc = isHalfSession
+    const isHalfSession = B3_HALF_SESSIONS.includes(date) || B3_LATE_OPEN_SESSIONS.includes(date);
+    const open = B3_LATE_OPEN_SESSIONS.includes(date) ? LATE_OPEN : REGULAR_SESSION;
+    const openUtc = localTimeToUtc(date, open.openHour, open.openMinute);
+    const closeUtc = B3_HALF_SESSIONS.includes(date)
       ? localTimeToUtc(date, HALF_SESSION_CLOSE.closeHour, HALF_SESSION_CLOSE.closeMinute)
       : localTimeToUtc(date, REGULAR_SESSION.closeHour, REGULAR_SESSION.closeMinute);
     return { date, openUtc, closeUtc, isHalfSession };
