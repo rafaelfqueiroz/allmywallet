@@ -113,7 +113,10 @@ test('states the quote timestamp and the delay tier next to the figures', async 
   // Portfólio's freshness line, in the dashboard's words (BR-022-32), with
   // SPEC-005 BR-005-27's import date beside the quote's.
   await expect(page.getByText(/cotação intradiária mais recente/i)).toBeVisible();
-  await expect(page.getByText(/atraso de até 30 minutos/i)).toBeVisible();
+  // SPEC-008 BR-008-04 (#271): the real tiers — how often an intraday-set quote
+  // is refreshed (420-minute session over 3 polls) and the provider's own delay.
+  await expect(page.getByText(/atualizadas a cada cerca de 140 min/i)).toBeVisible();
+  await expect(page.getByText(/30 min de atraso do provedor/i)).toBeVisible();
   await expect(page.getByText(/nunca em tempo real/i)).toBeVisible();
   await expect(page.getByText(/nenhum extrato importado ainda/i)).toBeVisible();
 });
