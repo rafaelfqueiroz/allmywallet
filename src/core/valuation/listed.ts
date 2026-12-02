@@ -68,11 +68,19 @@ interface ResolvedPrice {
 function resolvePrice(inputs: ListedValuationInputs): ResolvedPrice | null {
   const { close, latest } = inputs.prices;
 
-  if (inputs.mode === 'current' && latest !== null) {
-    // AR-29: the quote's instant is resolved to a São Paulo business date, not
-    // a UTC one — a quote taken at 21:30 UTC is the *next* day in UTC and
-    // would otherwise be reported as tomorrow's price.
-    const priceDate = businessDateInSaoPaulo(latest.quotedAt);
+  // AR-29: the quote's instant is resolved to a São Paulo business date, not
+  // a UTC one — a quote taken at 21:30 UTC is the *next* day in UTC and
+  // would otherwise be reported as tomorrow's price.
+  const latestDate = latest === null ? null : businessDateInSaoPaulo(latest.quotedAt);
+  // SPEC-008 BR-008-24 (#271): an asset outside the intraday set keeps an old
+  // intraday quote while COTAHIST keeps publishing its official close, so the
+  // quote wins only when it is from a later day than the close. On the same
+  // day the official close supersedes it (BR-008-09).
+  const intradayIsNewer =
+    latestDate !== null && (close === null || BusinessDate.isBefore(close.date, latestDate));
+
+  if (inputs.mode === 'current' && latest !== null && latestDate !== null && intradayIsNewer) {
+    const priceDate = latestDate;
     return {
       unitPrice: latest.price,
       priceDate,

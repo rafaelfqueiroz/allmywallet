@@ -128,7 +128,40 @@ describe('BR-009-02 / AC-2 — a historical valuation never touches an intraday 
   });
 
   it('uses the latest quote in current mode', () => {
-    // 100 × 45,00 = 4.500,00
+    // Yesterday's close, today's intraday quote: 100 × 45,00 = 4.500,00
+    const valued = valueListed(
+      inputs({
+        mode: 'current',
+        prices: {
+          close: close('2026-03-13', '38.42'),
+          latest: latest('45.00', '2026-03-16T18:00:00Z'),
+        },
+      }),
+    );
+    expect(to8(valued.value)).toBe('4500.00000000');
+    expect(valued.carriedForward).toBe(false);
+  });
+
+  it('SPEC-008 BR-008-24 (#271): an official close newer than the intraday quote wins', () => {
+    // An asset outside the intraday set: its last intraday quote is from
+    // 2026-03-12, COTAHIST has since published the 13th's close.
+    // 100 × 38,42 = 3.842,00, dated the 13th, carried forward to the 16th.
+    const valued = valueListed(
+      inputs({
+        mode: 'current',
+        prices: {
+          close: close('2026-03-13', '38.42'),
+          latest: latest('45.00', '2026-03-12T18:00:00Z'),
+        },
+      }),
+    );
+    expect(to8(valued.value)).toBe('3842.00000000');
+    expect(valued.priceDate).toBe('2026-03-13');
+    expect(valued.carriedForward).toBe(true);
+  });
+
+  it('SPEC-008 BR-008-09: on the same day, the official close supersedes the intraday quote', () => {
+    // Close and quote both dated the 16th: 100 × 38,42 = 3.842,00
     const valued = valueListed(
       inputs({
         mode: 'current',
@@ -138,7 +171,8 @@ describe('BR-009-02 / AC-2 — a historical valuation never touches an intraday 
         },
       }),
     );
-    expect(to8(valued.value)).toBe('4500.00000000');
+    expect(to8(valued.value)).toBe('3842.00000000');
+    expect(valued.priceDate).toBe('2026-03-16');
     expect(valued.carriedForward).toBe(false);
   });
 
