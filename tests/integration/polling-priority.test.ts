@@ -103,7 +103,7 @@ describe('SPEC-008 DrizzlePollingPriorityRepository (integration)', () => {
     );
   }
 
-  it('sums a position across tenants, and values it at the quote when no close exists', async () => {
+  it('sums a position across tenants, and falls back to the quote when no close exists', async () => {
     await position(alice, big.id, '100');
     await position(bob, big.id, '50');
     await quote(big.id, '20.5', '2026-12-02T14:00:00Z');
@@ -128,7 +128,7 @@ describe('SPEC-008 DrizzlePollingPriorityRepository (integration)', () => {
     expect(rows.find((r) => r.code === 'MUTE3')?.watched).toBe(false);
   });
 
-  it('BR-008-24: an official close newer than the quote prices the position', async () => {
+  it('BR-008-22: the last official close prices the position, not an older quote', async () => {
     await position(alice, oldQuote.id, '10');
     await quote(oldQuote.id, '5', '2026-11-27T17:00:00Z');
     await close(oldQuote.id, '2026-12-01', '8');
@@ -138,14 +138,14 @@ describe('SPEC-008 DrizzlePollingPriorityRepository (integration)', () => {
     expect(row?.marketValue?.toString()).toBe('80'); // 10 × 8, not 10 × 5
   });
 
-  it('a quote from a later day than the close keeps the quote', async () => {
+  it('BR-008-22: a fresher intraday quote does not move the ranking value — the close does not churn mid-day', async () => {
     await position(alice, oldQuote.id, '10');
     await quote(oldQuote.id, '9', '2026-12-02T14:00:00Z');
     await close(oldQuote.id, '2026-12-01', '8');
 
     const [row] = await repository.describe([oldQuote]);
 
-    expect(row?.marketValue?.toString()).toBe('90');
+    expect(row?.marketValue?.toString()).toBe('80'); // 10 × the close, not 10 × 9
   });
 
   it('an asset with a close and no quote is valued at the close; one with neither has no value', async () => {

@@ -5,7 +5,8 @@ import {
   holdUntil,
   isHoldActive,
   quotaReportFromError,
-  remainingObservedToday,
+  bindingProviderRemaining,
+  refusalHoldUntil,
   retryAfterSecondsFromError,
 } from './quota-state';
 
@@ -86,21 +87,60 @@ describe('quota report and retry-after from an error', () => {
   });
 });
 
-describe('remainingObservedToday (BR-008-19)', () => {
-  const sameDay = (instant: Date) => instant.toISOString().startsWith('2026-12-02');
+describe('refusalHoldUntil (BR-008-27)', () => {
+  const nextOpen = new Date('2026-12-03T13:00:00Z');
 
-  it('uses the remaining only when observed today', () => {
-    expect(remainingObservedToday({ remaining: 400, observedAt: NOW }, sameDay)).toBe(400);
-    expect(
-      remainingObservedToday(
-        { remaining: 400, observedAt: new Date('2026-12-01T15:00:00Z') },
-        sameDay,
-      ),
-    ).toBeNull();
+  it('quota exhausted (remaining 0): holds to the later of retry-after and the next open', () => {
+    expect(refusalHoldUntil(NOW, { remaining: 0 }, 34078, nextOpen)).toEqual(nextOpen);
+  });
+
+  it('remaining absent counts as exhausted — nothing says otherwise', () => {
+    expect(refusalHoldUntil(NOW, undefined, 60, nextOpen)).toEqual(nextOpen);
+    expect(refusalHoldUntil(NOW, { limit: 1000 }, undefined, nextOpen)).toEqual(nextOpen);
+  });
+
+  it('quota left (the per-minute limit): holds for retry-after alone', () => {
+    expect(refusalHoldUntil(NOW, { remaining: 612 }, 45, nextOpen)).toEqual(
+      new Date(NOW.getTime() + 45_000),
+    );
+  });
+
+  it('quota left and no retry-after: 60 seconds', () => {
+    expect(refusalHoldUntil(NOW, { remaining: 612 }, undefined, nextOpen)).toEqual(
+      new Date(NOW.getTime() + 60_000),
+    );
+    expect(refusalHoldUntil(NOW, { remaining: 1 }, 0, nextOpen)).toEqual(
+      new Date(NOW.getTime() + 60_000),
+    );
+  });
+});
+
+describe('bindingProviderRemaining (BR-008-19)', () => {
+  const sameDay = (instant: Date) => instant.toISOString().startsWith('2026-12-02');
+  const bind = (observation: Parameters<typeof bindingProviderRemaining>[0]) =>
+    bindingProviderRemaining(observation, NOW, 30, 100, sameDay);
+
+  it('a report from today is authoritative whatever it says', () => {
+    expect(bind({ remaining: 400, observedAt: NOW })).toBe(400);
+  });
+
+  it('an earlier day’s report at or below the reserve still binds, until a newer one replaces it', () => {
+    const yesterday = new Date('2026-12-01T15:00:00Z');
+    expect(bind({ remaining: 100, observedAt: yesterday })).toBe(100);
+    expect(bind({ remaining: 0, observedAt: yesterday })).toBe(0);
+  });
+
+  it('an earlier day’s report with room above the reserve is ignored', () => {
+    expect(bind({ remaining: 101, observedAt: new Date('2026-12-01T15:00:00Z') })).toBeNull();
+  });
+
+  it('a binding report expires once it is as old as the window', () => {
+    expect(bind({ remaining: 0, observedAt: new Date('2026-11-03T15:00:00Z') })).toBe(0); // 29 days
+    expect(bind({ remaining: 0, observedAt: new Date('2026-11-02T15:00:00Z') })).toBeNull(); // 30 days
   });
 
   it('is null with no observation or no remaining count', () => {
-    expect(remainingObservedToday(null, sameDay)).toBeNull();
-    expect(remainingObservedToday({ limit: 1000, observedAt: NOW }, sameDay)).toBeNull();
+    expect(bind(null)).toBeNull();
+    expect(bind({ limit: 1000, observedAt: NOW })).toBeNull();
   });
 });

@@ -1,14 +1,13 @@
 import { logger } from '@/lib/logger';
 import { db as globalDb, type Database } from '@/db/client';
 import { resolveConfig } from '@/config/resolve';
-import { businessDateInSaoPaulo, type BusinessDate } from '@/core/shared/clock';
+import type { BusinessDate } from '@/core/shared/clock';
 import type { AssetId } from '@/core/shared/ids';
 import { computePollingSet } from '@/core/quotes/polling-set';
 import { rankPollingSet } from '@/core/quotes/polling-priority';
-import { planIntraday } from '@/core/quotes/intraday-plan';
-import { addDays, countTradingDays, nextSessionOpen } from '@/core/quotes/trading-days';
-import { holdUntil, isHoldActive, remainingObservedToday } from '@/core/quotes/quota-state';
-import { INDEX_CALLS_PER_DAY } from '@/core/quotes/budget';
+import { nextSessionOpen } from '@/core/quotes/trading-days';
+import { ondemandReserve } from '@/core/quotes/budget';
+import { isHoldActive, refusalHoldUntil } from '@/core/quotes/quota-state';
 import { pollHeldAsset } from '@/core/quotes/poll-held-asset';
 import { enumerateCatchUpDays } from '@/core/quotes/catch-up-days';
 import { syncOfficialCloses } from '@/core/quotes/sync-official-closes';
@@ -20,6 +19,7 @@ import type {
   Clock,
   CloseGapRepositoryPort,
   HeldAssetsPort,
+  IndexSeriesRepositoryPort,
   LatestCloseDatePort,
   OfficialCloseSource,
   PollingPriorityPort,
@@ -34,6 +34,7 @@ import { enqueue } from '@/lib/queue';
 import { QUEUE } from '@/worker/queues';
 import type { OpportunityEvaluateJobPayload } from '@/worker/handlers/opportunity';
 import type { SnapshotJobPayload } from '@/worker/handlers/valuation';
+import { indexCallDoneToday, loadIntradayPlan } from './intraday-plan-loader';
 import {
   buildOfficialCloseSource,
   buildQuoteProvider,
@@ -78,6 +79,8 @@ export interface QuotesHandlerDeps {
   readonly heldAssets: HeldAssetsPort;
   /** BR-008-22: gathers watch-rule and position-value facts for the intraday ranking. */
   readonly priority: PollingPriorityPort;
+  /** BR-008-21: whether today's IBOV request is still to come, so polling leaves its slot. */
+  readonly indexSeries: IndexSeriesRepositoryPort;
   /** BR-008-23/27: the refusal hold and the provider's last quota report, persisted. */
   readonly runtimeState: QuoteRuntimeStatePort;
   /**
@@ -137,6 +140,7 @@ async function resolveDeps(overrides?: Partial<QuotesHandlerDeps>): Promise<Reso
     budgetCounter: overrides?.budgetCounter ?? composition.budgetCounter,
     heldAssets: overrides?.heldAssets ?? new DrizzleHeldAssetsRepository(database),
     priority: overrides?.priority ?? composition.priority,
+    indexSeries: overrides?.indexSeries ?? composition.indexSeriesRepository,
     runtimeState: overrides?.runtimeState ?? composition.runtimeState,
     failedAttempts: overrides?.failedAttempts ?? moduleFailedAttempts,
     provider: overrides?.provider ?? (await buildQuoteProvider(database)),
@@ -172,6 +176,7 @@ export async function handleQuotesPoll(overrides?: Partial<QuotesHandlerDeps>): 
     budgetCounter,
     heldAssets,
     priority,
+    indexSeries,
     runtimeState,
     failedAttempts,
     provider,
@@ -194,7 +199,12 @@ export async function handleQuotesPoll(overrides?: Partial<QuotesHandlerDeps>): 
     );
     return;
   }
-  if (heldUntil !== null) await runtimeState.clearHold();
+  if (heldUntil !== null) {
+    // The refusal is over: a `remaining: 0` it left behind described the window
+    // it refused, and must not outlive it (BR-008-19). The next response brings a new one.
+    await runtimeState.clearHold();
+    await runtimeState.clearProviderQuota();
+  }
 
   const pollingSetIds = await computePollingSet({ heldAssets, catalog });
   if (pollingSetIds.length === 0) return;
@@ -203,31 +213,17 @@ export async function handleQuotesPoll(overrides?: Partial<QuotesHandlerDeps>): 
   const config = await resolveQuoteBudgetConfig(resolveConfigWith);
 
   // BR-008-22/23: the plan is derived every cycle, never stored.
-  const today = clock.today();
   const ranked = rankPollingSet(await priority.describe(polledCandidates));
   const byId = new Map(polledCandidates.map((asset) => [asset.id, asset]));
-  const windowStart = addDays(today, -(config.quotaWindowDays - 1));
-  const beforeToday = await budgetCounter.usageBetween(windowStart, addDays(today, -1));
-  const providerQuota = await runtimeState.getProviderQuota();
-  const plan = planIntraday({
-    requestQuota: config.requestQuota,
-    ondemandReservePct: config.ondemandReservePct,
-    tradingDaysInWindow: countTradingDays(
-      (date) => calendar.isTradingDay(date),
-      today,
-      config.quotaWindowDays,
-    ),
-    usedInWindowBeforeToday: beforeToday.scheduled,
-    usedToday: (await budgetCounter.usageBetween(today, today)).scheduled,
-    providerRemaining: remainingObservedToday(
-      providerQuota,
-      (instant) => businessDateInSaoPaulo(instant) === today,
-    ),
-    pollsPerAsset: config.intradayPollsPerAsset,
-    sessionMinutes: calendar.regularSessionMinutes(),
-    cadenceFloorMinutes: config.cadenceMinutes,
-    indexCallsPerDay: INDEX_CALLS_PER_DAY,
+  const today = clock.today();
+  const { plan, usedToday } = await loadIntradayPlan({
+    clock,
+    calendar,
+    budgetCounter,
+    runtimeState,
+    config,
     rankedAssetIds: ranked,
+    indexCallPending: !(await indexCallDoneToday(runtimeState, indexSeries, today)),
   });
   const assets = plan.intradaySet.flatMap((id) => {
     const asset = byId.get(id);
@@ -265,13 +261,33 @@ export async function handleQuotesPoll(overrides?: Partial<QuotesHandlerDeps>): 
    * changed.
    */
   const evaluatableAssetIds: string[] = [];
+  // BR-008-19 (#271): the provider's count is re-applied after every response,
+  // not only at the cycle's start — `providerLimit` is the day's spending
+  // ceiling that the latest `remaining` implies (what is left less the on-demand
+  // reserve, on top of what has been spent by then). `sent` tracks the requests
+  // this cycle has made, so it can be added to the day's count at the start.
+  const reserve = ondemandReserve(config.requestQuota, config.ondemandReservePct);
+  let sent = 0;
+  let providerLimit = Number.POSITIVE_INFINITY;
   for (const asset of assets) {
     const result = await pollHeldAsset({ repository, provider, budgetCounter, clock }, asset, {
       spacingMinutes: plan.spacingMinutes,
-      canSpend: plan.canSpend,
+      canSpend: (used) => plan.canSpend(used) && used < providerLimit,
       lastFailedAttemptAt: failedAttempts.get(asset.id) ?? null,
     });
-    if (result.quota) lastQuota = result.quota;
+    if (
+      result.outcome === 'polled' ||
+      result.outcome === 'failed' ||
+      result.outcome === 'refused'
+    ) {
+      sent += 1;
+    }
+    if (result.quota) {
+      lastQuota = result.quota;
+      if (result.quota.remaining !== undefined) {
+        providerLimit = usedToday + sent + Math.max(0, result.quota.remaining - reserve);
+      }
+    }
     if (result.outcome === 'polled') {
       polled += 1;
       failedAttempts.delete(asset.id);
@@ -288,8 +304,11 @@ export async function handleQuotesPoll(overrides?: Partial<QuotesHandlerDeps>): 
     } else if (result.outcome === 'refused') {
       refused += 1;
       // BR-008-27: not a failure to retry — hold everything and stop this cycle now.
-      const until = holdUntil(
+      // Only an exhausted quota holds to the next session; brapi's per-minute
+      // limit answers with the same status, and holds for `retry-after` alone.
+      const until = refusalHoldUntil(
         now,
+        result.quota,
         result.retryAfterSeconds,
         nextSessionOpen((date) => calendar.sessionFor(date), now, today),
       );

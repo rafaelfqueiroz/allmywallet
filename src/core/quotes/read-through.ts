@@ -6,8 +6,8 @@ import { QuotesErrorCode } from './errors';
 import { isQuoteStale } from './staleness';
 import { hasOndemandBudget } from './budget';
 import {
-  holdUntil,
   isHoldActive,
+  refusalHoldUntil,
   quotaReportFromError,
   retryAfterSecondsFromError,
 } from './quota-state';
@@ -175,8 +175,9 @@ export async function getQuote(
       ports.runtimeState
     ) {
       await ports.runtimeState.setHoldUntil(
-        holdUntil(
+        refusalHoldUntil(
           now,
+          quota,
           retryAfterSecondsFromError(fetched.error),
           nextSessionOpen((date) => ports.calendar.sessionFor(date), now, ports.clock.today()),
         ),

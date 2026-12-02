@@ -13,6 +13,12 @@ export interface EvaluateBudgetInput {
   readonly usage: BudgetUsage;
   readonly requestQuota: number;
   readonly budgetAlertPct: number;
+  /**
+   * BR-008-19/21: what the provider says it has counted in its window
+   * (`limit − remaining`), when it reported one — it sees calls this system
+   * cannot, such as refused ones from before this fix. `null` when none.
+   */
+  readonly providerUsed: number | null;
   /** Trading days of the window already elapsed (`from` through today), for the run rate. */
   readonly tradingDaysElapsed: number;
   readonly tradingDaysInWindow: number;
@@ -31,11 +37,14 @@ export interface EvaluateBudgetResult {
 }
 
 export function evaluateBudget(input: EvaluateBudgetInput): EvaluateBudgetResult {
+  // The provider's own count is authoritative where it is higher (BR-008-19).
+  const used = Math.max(totalUsed(input.usage), input.providerUsed ?? 0);
+  const effective = { scheduled: used, ondemand: 0 };
   return {
-    consumptionPct: consumptionPct(input.usage, input.requestQuota),
-    alertCrossed: crossedAlertThreshold(input.usage, input.requestQuota, input.budgetAlertPct),
+    consumptionPct: consumptionPct(effective, input.requestQuota),
+    alertCrossed: crossedAlertThreshold(effective, input.requestQuota, input.budgetAlertPct),
     projectedWindowUsage: projectedWindowUsage(
-      totalUsed(input.usage),
+      used,
       input.tradingDaysElapsed,
       input.tradingDaysInWindow,
     ),

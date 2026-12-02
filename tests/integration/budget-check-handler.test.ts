@@ -10,6 +10,7 @@ import { getEffectiveConfig } from '@/config/effective';
 import { setConfigValue, invalidateDeploymentCache } from '@/config/resolve';
 import { DrizzleAssetCatalogRepository } from '@/adapters/db/asset-catalog-repository';
 import { DrizzleQuoteBudgetCounter } from '@/adapters/db/quote-budget-counter';
+import { DrizzleQuoteRuntimeState } from '@/adapters/db/quote-runtime-state';
 import {
   FakeHeldAssetsPort,
   FakePollingPriority,
@@ -17,7 +18,7 @@ import {
 } from '@/core/quotes/test-support';
 import { handleBudgetCheck } from '@/worker/handlers/budget';
 import { applyMigrations, startTestDatabase, type TestDatabase } from '../support/postgres';
-import { resetConfigState } from '../support/reset';
+import { resetConfigState, resetQuoteRuntimeState } from '../support/reset';
 
 /**
  * SPEC-008 BR-008-21/22/23 (#271) — `budget.check` over the rolling window,
@@ -39,6 +40,7 @@ describe('SPEC-008 budget.check handler — rolling window and intraday-set aler
   }, 180_000);
 
   afterAll(async () => {
+    await resetQuoteRuntimeState(database.migrationUrl);
     await pool.end();
     await database.stop();
   });
@@ -137,6 +139,46 @@ describe('SPEC-008 budget.check handler — rolling window and intraday-set aler
     const call = warn.mock.calls.find((c) => String(c[1]).includes('BR-008-21'));
     expect(call?.[0]).toMatchObject({ requestQuota: 1000, windowDays: 30 });
     expect(call?.[0]).toMatchObject({ consumptionPct: 70 });
+  });
+
+  it('BR-008-22/21: each alert is raised once per São Paulo day, surviving a restart', async () => {
+    const counter = new DrizzleQuoteBudgetCounter(db);
+    for (let i = 0; i < 800; i += 1)
+      await counter.increment(BusinessDate.of('2026-03-10'), 'scheduled');
+    const held = await seedHeldAssets(63);
+    const warn = vi.spyOn(logger, 'warn');
+
+    await run(held);
+    await run(held); // a later cycle the same day, fresh handler state
+    const count = (needle: string) => warnings(warn).filter((m) => m.includes(needle)).length;
+    expect(count('BR-008-21')).toBe(1);
+    expect(count('BR-008-22')).toBe(1);
+
+    // The next day both are raised again.
+    await handleBudgetCheck({
+      database: db,
+      clock: new FakeClock('2026-03-17T14:00:00Z'),
+      calendar: new FakeTradingCalendar(windowWeekdays()),
+      catalog: new DrizzleAssetCatalogRepository(db),
+      budgetCounter: new DrizzleQuoteBudgetCounter(db),
+      heldAssets: new FakeHeldAssetsPort(held),
+      priority: new FakePollingPriority(),
+    });
+    expect(count('BR-008-21')).toBe(2);
+    expect(count('BR-008-22')).toBe(2);
+  });
+
+  it('BR-008-19/21: consumption is the larger of our count and the provider’s limit − remaining', async () => {
+    // We counted nothing; brapi says 1000 - 100 = 900 of its window is spent.
+    await new DrizzleQuoteRuntimeState(db).setProviderQuota({
+      limit: 1000,
+      remaining: 100,
+      observedAt: new Date('2026-03-16T13:00:00Z'),
+    });
+    const warn = vi.spyOn(logger, 'warn');
+    await run(await seedHeldAssets(5));
+    const call = warn.mock.calls.find((c) => String(c[1]).includes('BR-008-21'));
+    expect(call?.[0]).toMatchObject({ consumptionPct: 90, providerUsed: 900 });
   });
 
   it('#271: clears the cadence degradation the retired ladder wrote, and never writes one', async () => {

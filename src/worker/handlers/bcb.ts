@@ -13,17 +13,19 @@ import {
   type TradingCalendar,
 } from '@/core/quotes/ports';
 import {
-  holdUntil,
   isHoldActive,
+  refusalHoldUntil,
   quotaReportFromError,
   retryAfterSecondsFromError,
 } from '@/core/quotes/quota-state';
 import { nextSessionOpen } from '@/core/quotes/trading-days';
 import { BcbSgsErrorCode, sgsRequestWindows } from '@/adapters/quotes/bcb-sgs';
+import { indexCallDoneToday, loadIntradayPlan } from './intraday-plan-loader';
 import {
   buildIndexSeriesProvider,
   buildQuoteProvider,
   buildQuotesComposition,
+  resolveQuoteBudgetConfig,
 } from './composition';
 
 export interface BcbSyncDeps {
@@ -106,17 +108,43 @@ export async function handleBcbSync(overrides?: Partial<BcbSyncDeps>): Promise<v
   // dispatch report: the spec's Description lists IBOV alongside the BCB
   // series but names no source for it, and no BR/AC in scope tests it
   // directly.
+  // BR-008-20/21: the IBOV request respects the day's cap like any poll — it
+  // uses the slot the plan keeps for it, but not one beyond the allowance.
+  const indexAffordable = async (): Promise<boolean> => {
+    const config = await resolveQuoteBudgetConfig(overrides?.database);
+    const { plan, usedToday } = await loadIntradayPlan({
+      clock,
+      calendar,
+      budgetCounter,
+      runtimeState,
+      config,
+      rankedAssetIds: [],
+      indexCallPending: true,
+    });
+    return plan.canSpendIndex(usedToday);
+  };
   const quoteProvider = overrides?.quoteProvider ?? (await buildQuoteProvider(overrides?.database));
   // SPEC-008 BR-008-27: a hold in effect means no quote request goes out — the
   // IBOV point is skipped for today, not retried against a refusing provider.
   const now = clock.now();
   const heldUntil = await runtimeState.getHoldUntil();
+  const today = clock.today();
   if (isHoldActive(heldUntil, now)) {
     logger.info(
       { queue: 'bcb.sync', heldUntil: heldUntil?.toISOString() },
       'bcb.sync: IBOV fetch skipped — quote requests held after a provider refusal',
     );
+  } else if (await indexCallDoneToday(runtimeState, indexSeriesRepository, today)) {
+    // SPEC-008 BR-008-21 (#271): one IBOV request a day, however many times
+    // pg-boss retries this job or worker-start catch-up runs it.
+    logger.info({ queue: 'bcb.sync' }, 'bcb.sync: IBOV already requested today; not fetched again');
+  } else if (!(await indexAffordable())) {
+    logger.warn(
+      { queue: 'bcb.sync' },
+      "bcb.sync: IBOV fetch skipped — today's request allowance is spent",
+    );
   } else {
+    await runtimeState.setMarker('index_attempt', today);
     // SPEC-008 BR-008-21: every request sent counts against the window, the
     // IBOV fetch included — counted before it is sent, so a refusal or a
     // network error with no response is counted too.
@@ -144,8 +172,9 @@ export async function handleBcbSync(overrides?: Partial<BcbSyncDeps>): Promise<v
       if (quota) await runtimeState.setProviderQuota({ ...quota, observedAt: now });
       if (ibov.error.code === QuoteProviderErrorCode.QUOTA_REFUSED) {
         await runtimeState.setHoldUntil(
-          holdUntil(
+          refusalHoldUntil(
             now,
+            quota,
             retryAfterSecondsFromError(ibov.error),
             nextSessionOpen((date) => calendar.sessionFor(date), now, clock.today()),
           ),

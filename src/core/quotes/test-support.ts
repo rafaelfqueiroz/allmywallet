@@ -12,6 +12,7 @@ import type {
   BudgetKind,
   BudgetUsage,
   ProviderQuotaObservation,
+  QuoteMarker,
   QuoteRuntimeStatePort,
   CloseGap,
   CloseGapRepositoryPort,
@@ -412,6 +413,20 @@ export class FakeQuoteRuntimeState implements QuoteRuntimeStatePort {
 
   async setProviderQuota(observation: ProviderQuotaObservation): Promise<void> {
     this.quota = observation;
+  }
+
+  async clearProviderQuota(): Promise<void> {
+    this.quota = null;
+  }
+
+  readonly markers = new Map<QuoteMarker, string>();
+
+  async getMarker(name: QuoteMarker): Promise<string | null> {
+    return this.markers.get(name) ?? null;
+  }
+
+  async setMarker(name: QuoteMarker, value: string): Promise<void> {
+    this.markers.set(name, value);
   }
 }
 

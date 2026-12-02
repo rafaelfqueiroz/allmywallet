@@ -200,14 +200,29 @@ describe('SPEC-008 quotes.poll — rolling quota, intraday set, refusal hold (in
   it('BR-008-22: a day stops polling once its allowance is spent', async () => {
     await seedAssets(63);
     const counter = new DrizzleQuoteBudgetCounter(db);
-    for (let i = 0; i < DAILY_ALLOWANCE - 1; i += 1) {
+    // 38 already spent: polling may reach 39, because the 40th is the IBOV request's slot.
+    for (let i = 0; i < DAILY_ALLOWANCE - 2; i += 1) {
       await counter.increment(BusinessDate.of('2026-03-16'), 'scheduled');
     }
     const provider = acceptingProvider();
 
     await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', provider));
 
-    expect(provider.callCount).toBe(1); // one request left in today's 40
+    expect(provider.callCount).toBe(1);
+    expect((await usageOn('2026-03-16')).scheduled).toBe(DAILY_ALLOWANCE - 1);
+
+    // The slot is still there for bcb.sync: the IBOV request goes out.
+    const ibov = new FakeQuoteProvider();
+    ibov.set('^BVSP', () => quoteOf('^BVSP'));
+    await handleBcbSync({
+      database: db,
+      clock: new FakeClock('2026-03-16T21:00:00Z'),
+      calendar: new FakeTradingCalendar(windowTradingDays()),
+      indexSeriesRepository: new DrizzleIndexSeriesRepository(db),
+      provider: { fetchSeries: async () => ok([]) },
+      quoteProvider: ibov,
+    });
+    expect(ibov.callCount).toBe(1);
     expect((await usageOn('2026-03-16')).scheduled).toBe(DAILY_ALLOWANCE);
   });
 
@@ -281,10 +296,143 @@ describe('SPEC-008 quotes.poll — rolling quota, intraday set, refusal hold (in
     expect(await state.getHoldUntil()).toBeNull(); // the expired hold was cleared
   });
 
+  it('BR-008-27: a 429 with quota left (brapi’s per-minute limit) holds for retry-after alone and ends the cycle', async () => {
+    await seedAssets(63);
+    const provider = new FakeQuoteProvider();
+    provider.set('ST003', () =>
+      err(
+        domainError(QuoteProviderErrorCode.QUOTA_REFUSED, {
+          [QuotaContextKey.RETRY_AFTER_SECONDS]: 45,
+          [QuotaContextKey.REMAINING]: 612,
+        }),
+      ),
+    );
+
+    await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', provider));
+    expect(provider.callCount).toBe(1); // the rest of the cycle was skipped
+
+    const state = new DrizzleQuoteRuntimeState(db);
+    expect(await state.getHoldUntil()).toEqual(new Date('2026-03-16T14:00:45.000Z'));
+
+    // Inside the 45 seconds: nothing. After them: polling resumes the same day.
+    await handleQuotesPoll(depsAt('2026-03-16T14:00:30Z', provider));
+    expect(provider.callCount).toBe(1);
+    provider.set('ST003', () => quoteOf('ST003'));
+    await handleQuotesPoll(depsAt('2026-03-16T14:05:00Z', provider));
+    expect(provider.callCount).toBeGreaterThan(1);
+  });
+
+  it('BR-008-27: a 429 with no retry-after and quota left holds 60 seconds', async () => {
+    await seedAssets(2);
+    const provider = new FakeQuoteProvider();
+    provider.set('ST003', () =>
+      err(domainError(QuoteProviderErrorCode.QUOTA_REFUSED, { [QuotaContextKey.REMAINING]: 5 })),
+    );
+    await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', provider));
+    expect(await new DrizzleQuoteRuntimeState(db).getHoldUntil()).toEqual(
+      new Date('2026-03-16T14:01:00.000Z'),
+    );
+  });
+
+  it('BR-008-27: a long retry-after (21 days) holds across the following sessions, then polling resumes', async () => {
+    await seedAssets(63);
+    const provider = new FakeQuoteProvider();
+    provider.set('ST003', () =>
+      err(
+        domainError(QuoteProviderErrorCode.QUOTA_REFUSED, {
+          [QuotaContextKey.RETRY_AFTER_SECONDS]: 21 * 24 * 3600,
+          [QuotaContextKey.REMAINING]: 0,
+        }),
+      ),
+    );
+    await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', provider));
+    expect(provider.callCount).toBe(1);
+    expect(await new DrizzleQuoteRuntimeState(db).getHoldUntil()).toEqual(
+      new Date('2026-04-06T14:00:00.000Z'),
+    );
+
+    // Every weekday session in between, three cycles each: not one request.
+    for (let day = 17; day <= 30; day += 1) {
+      for (const hour of ['13:00', '15:30', '19:55']) {
+        await handleQuotesPoll(depsAt(`2026-03-${day}T${hour}:00Z`, provider));
+      }
+    }
+    for (const day of ['01', '02', '03']) {
+      await handleQuotesPoll(depsAt(`2026-04-${day}T14:00:00Z`, provider));
+    }
+    await handleQuotesPoll(depsAt('2026-04-06T13:59:00Z', provider)); // a minute before it ends
+    expect(provider.callCount).toBe(1);
+
+    provider.set('ST003', () => quoteOf('ST003'));
+    await handleQuotesPoll(depsAt('2026-04-06T14:05:00Z', provider)); // five minutes past
+    expect(provider.callCount).toBeGreaterThan(1);
+  });
+
+  it('BR-008-19: the provider’s remaining count is re-applied after every response, not only at the start', async () => {
+    await seedAssets(63);
+    const provider = new FakeQuoteProvider();
+    // The provider's own countdown: 105 left after the first request, one fewer each time.
+    // 100 of it is the on-demand reserve, so 5 more scheduled requests fit after the first.
+    let remaining = 106;
+    for (const asset of assets) {
+      provider.set(asset.code, () => {
+        remaining -= 1;
+        return ok({
+          ticker: asset.code,
+          price: Money.fromString('10.00'),
+          quotedAt: new Date(),
+          source: 'brapi_free',
+          quota: { limit: 1000, remaining },
+        });
+      });
+    }
+
+    await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', provider));
+
+    // First request leaves 105: spent 1, plus 5 above the reserve = 6 in the day.
+    expect(provider.callCount).toBe(6);
+  });
+
+  it('BR-008-19: yesterday’s report at or below the reserve still binds until a newer one arrives, and expires with the window', async () => {
+    await seedAssets(63);
+    const state = new DrizzleQuoteRuntimeState(db);
+    await state.setProviderQuota({
+      limit: 1000,
+      remaining: 40,
+      observedAt: new Date('2026-03-13T20:00:00Z'),
+    });
+
+    const blocked = acceptingProvider();
+    await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', blocked));
+    expect(blocked.callCount).toBe(0);
+
+    // 30 days later the quota it described has rolled off.
+    const free = acceptingProvider();
+    await handleQuotesPoll(depsAt('2026-04-13T14:00:00Z', free));
+    expect(free.callCount).toBeGreaterThan(0);
+  });
+
+  it('a hold that has ended also drops the quota report it left, so a stale remaining 0 cannot linger', async () => {
+    await seedAssets(63);
+    const state = new DrizzleQuoteRuntimeState(db);
+    await state.setProviderQuota({
+      limit: 1000,
+      remaining: 0,
+      observedAt: new Date('2026-03-13T20:00:00Z'),
+    });
+    await state.setHoldUntil(new Date('2026-03-16T13:00:00Z'), 'test');
+    const provider = acceptingProvider();
+
+    await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', provider));
+
+    expect(provider.callCount).toBe(SET_SIZE);
+  });
+
   it('BR-008-19: the provider-reported remaining count caps spending, less the on-demand reserve', async () => {
     await seedAssets(63);
     const state = new DrizzleQuoteRuntimeState(db);
-    // Observed earlier today: 103 left. Reserve is 100, so 3 more scheduled requests.
+    // Observed earlier today: 103 left. Reserve is 100, so 3 more scheduled requests —
+    // one of which is the IBOV request's slot, still to come today.
     await state.setProviderQuota({
       limit: 1000,
       remaining: 103,
@@ -295,15 +443,15 @@ describe('SPEC-008 quotes.poll — rolling quota, intraday set, refusal hold (in
 
     await handleQuotesPoll(depsAt('2026-03-16T14:00:00Z', provider));
 
-    expect(provider.callCount).toBe(3);
+    expect(provider.callCount).toBe(2);
   });
 
-  it('BR-008-19: a remaining count observed on an earlier day is ignored', async () => {
+  it('BR-008-19: an earlier day’s remaining count with room above the reserve is ignored', async () => {
     await seedAssets(63);
     const state = new DrizzleQuoteRuntimeState(db);
     await state.setProviderQuota({
       limit: 1000,
-      remaining: 0,
+      remaining: 500,
       observedAt: new Date('2026-03-13T14:00:00Z'),
     });
     const provider = acceptingProvider();
@@ -393,6 +541,45 @@ describe('SPEC-008 quotes.poll — rolling quota, intraday set, refusal hold (in
       expect(await new DrizzleQuoteRuntimeState(db).getHoldUntil()).toEqual(
         new Date('2026-03-17T13:00:00.000Z'),
       );
+    });
+
+    it('BR-008-21: retries and restarts in one day make at most one IBOV request', async () => {
+      const provider = new FakeQuoteProvider();
+      provider.set('^BVSP', () => quoteOf('^BVSP'));
+      // First run, a pg-boss retry, worker-start catch-up: each with fresh dependencies.
+      for (const instant of [
+        '2026-03-16T21:00:00Z',
+        '2026-03-16T21:00:20Z',
+        '2026-03-16T22:30:00Z',
+      ]) {
+        await handleBcbSync(bcbDeps(provider, instant));
+      }
+      expect(provider.callCount).toBe(1);
+      expect((await usageOn('2026-03-16')).scheduled).toBe(1);
+
+      // The next day it is fetched once more.
+      await handleBcbSync(bcbDeps(provider, '2026-03-17T21:00:00Z'));
+      expect(provider.callCount).toBe(2);
+    });
+
+    it('a failed IBOV attempt is not retried the same day, and is counted once', async () => {
+      const provider = new FakeQuoteProvider();
+      provider.set('^BVSP', () => err(domainError(QuoteProviderErrorCode.UNAVAILABLE, {})));
+      await handleBcbSync(bcbDeps(provider, '2026-03-16T21:00:00Z'));
+      await handleBcbSync(bcbDeps(provider, '2026-03-16T21:10:00Z'));
+      expect(provider.callCount).toBe(1);
+      expect((await usageOn('2026-03-16')).scheduled).toBe(1);
+    });
+
+    it('BR-008-20: the IBOV request respects the day’s cap', async () => {
+      const counter = new DrizzleQuoteBudgetCounter(db);
+      for (let i = 0; i < DAILY_ALLOWANCE; i += 1) {
+        await counter.increment(BusinessDate.of('2026-03-16'), 'scheduled');
+      }
+      const provider = new FakeQuoteProvider();
+      provider.set('^BVSP', () => quoteOf('^BVSP'));
+      await handleBcbSync(bcbDeps(provider, '2026-03-16T21:00:00Z'));
+      expect(provider.callCount).toBe(0);
     });
 
     it('under a hold the IBOV fetch is skipped and nothing is counted', async () => {

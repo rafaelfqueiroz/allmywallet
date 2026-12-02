@@ -2,7 +2,11 @@ import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Database } from '@/db/client';
 import { runtimeState } from '@/db/schema/config';
-import type { ProviderQuotaObservation, QuoteRuntimeStatePort } from '@/core/quotes/ports';
+import type {
+  ProviderQuotaObservation,
+  QuoteMarker,
+  QuoteRuntimeStatePort,
+} from '@/core/quotes/ports';
 
 /**
  * SPEC-008 BR-008-23/BR-008-27 — the refusal hold and the provider's last
@@ -19,6 +23,8 @@ import type { ProviderQuotaObservation, QuoteRuntimeStatePort } from '@/core/quo
  */
 const HOLD_KEY = 'quotes.refusal_hold';
 const QUOTA_KEY = 'quotes.provider_quota';
+const markerKey = (name: QuoteMarker) => `quotes.marker.${name}`;
+const markerSchema = z.object({ value: z.string() });
 
 const holdSchema = z.object({ until: z.string() });
 const quotaSchema = z.object({
@@ -87,5 +93,18 @@ export class DrizzleQuoteRuntimeState implements QuoteRuntimeStatePort {
       },
       'SPEC-008 BR-008-19: the provider-reported quota, as of its last response',
     );
+  }
+
+  async clearProviderQuota(): Promise<void> {
+    await this.db.delete(runtimeState).where(eq(runtimeState.key, QUOTA_KEY));
+  }
+
+  async getMarker(name: QuoteMarker): Promise<string | null> {
+    const parsed = markerSchema.safeParse(await this.read(markerKey(name)));
+    return parsed.success ? parsed.data.value : null;
+  }
+
+  async setMarker(name: QuoteMarker, value: string): Promise<void> {
+    await this.write(markerKey(name), { value }, `SPEC-008 (#271): last ${name}`);
   }
 }

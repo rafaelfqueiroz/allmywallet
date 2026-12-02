@@ -35,6 +35,11 @@ export interface IntradayPlanInput {
   readonly cadenceFloorMinutes: number;
   /** Once-daily requests that are not asset polls — the IBOV fetch. */
   readonly indexCallsPerDay: number;
+  /**
+   * BR-008-21: the IBOV request has not been made today yet. While true its
+   * slot is held back from polling, so `bcb.sync` always finds room.
+   */
+  readonly indexCallPending: boolean;
   /** Polling set in priority order (watched first, then position value). */
   readonly rankedAssetIds: readonly AssetId[];
 }
@@ -49,8 +54,12 @@ export interface IntradayPlan {
   /** BR-008-22: operators are alerted when this is true. */
   readonly intradaySetSmallerThanPollingSet: boolean;
   readonly spacingMinutes: number;
-  /** BR-008-20/21: whether one more scheduled request fits today. */
+  /** What polling may reach today: `todayCap` less the IBOV slot while that is still pending. */
+  readonly pollCap: number;
+  /** BR-008-20/21: whether one more **poll** fits today. */
   canSpend(usedToday: number): boolean;
+  /** Whether the IBOV request fits today (it may use the slot polling leaves). */
+  canSpendIndex(usedToday: number): boolean;
 }
 
 /**
@@ -125,6 +134,8 @@ export function planIntraday(input: IntradayPlanInput): IntradayPlan {
   );
   const intradaySet = input.rankedAssetIds.slice(0, intradaySetSize);
 
+  const pollCap = Math.max(0, todayCap - (input.indexCallPending ? input.indexCallsPerDay : 0));
+
   return {
     scheduledShare,
     dailyAllowance,
@@ -137,6 +148,8 @@ export function planIntraday(input: IntradayPlanInput): IntradayPlan {
       sessionMinutes: input.sessionMinutes,
       cadenceFloorMinutes: input.cadenceFloorMinutes,
     }),
-    canSpend: (usedToday) => usedToday < todayCap,
+    pollCap,
+    canSpend: (usedToday) => usedToday < pollCap,
+    canSpendIndex: (usedToday) => usedToday < todayCap,
   };
 }

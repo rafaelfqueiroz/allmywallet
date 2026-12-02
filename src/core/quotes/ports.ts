@@ -199,7 +199,18 @@ export interface QuoteRuntimeStatePort {
   clearHold(): Promise<void>;
   getProviderQuota(): Promise<ProviderQuotaObservation | null>;
   setProviderQuota(observation: ProviderQuotaObservation): Promise<void>;
+  /** BR-008-19: drops the remembered report — used when a hold ends, so a stale `remaining: 0` cannot outlive the refusal it came from. */
+  clearProviderQuota(): Promise<void>;
+  /**
+   * BR-008-21/22 (#271): small named facts that must survive a restart — the
+   * São Paulo date of the last IBOV attempt (`index_attempt`) and of the last
+   * alert of each kind, so each is raised once a day instead of every cycle.
+   */
+  getMarker(name: QuoteMarker): Promise<string | null>;
+  setMarker(name: QuoteMarker, value: string): Promise<void>;
 }
+
+export type QuoteMarker = 'index_attempt' | 'alert_threshold' | 'alert_shortfall';
 
 /** One held asset, as the intraday ranking sees it (BR-008-22). */
 export interface PollingPriorityInput {

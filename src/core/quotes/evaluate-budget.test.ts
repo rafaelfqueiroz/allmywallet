@@ -10,6 +10,7 @@ describe('evaluateBudget', () => {
     tradingDaysInWindow: 21,
     intradaySetSize: 13,
     pollingSetSize: 13,
+    providerUsed: null,
   };
 
   it('reports no alert and no shortfall when consumption is low and the set fits', () => {
@@ -43,5 +44,25 @@ describe('evaluateBudget', () => {
     });
     // Hand-computed: 420 / 10 * 21 = 882.
     expect(result.projectedWindowUsage).toBe(882);
+  });
+
+  it('BR-008-19/21: the provider’s own count wins where it is higher than ours', () => {
+    // We counted 110; brapi says 1000 - 0 = 1000 used (it counted refused calls we never saw).
+    const result = evaluateBudget({
+      ...baseInput,
+      usage: { scheduled: 100, ondemand: 10 },
+      providerUsed: 1_000,
+    });
+    expect(result.consumptionPct).toBe(100);
+    expect(result.alertCrossed).toBe(true);
+  });
+
+  it('our own count wins where the provider reports less', () => {
+    const result = evaluateBudget({
+      ...baseInput,
+      usage: { scheduled: 600, ondemand: 100 },
+      providerUsed: 200,
+    });
+    expect(result.consumptionPct).toBe(70);
   });
 });

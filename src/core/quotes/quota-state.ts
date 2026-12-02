@@ -66,14 +66,47 @@ export function isHoldActive(until: Date | null, now: Date): boolean {
 }
 
 /**
- * BR-008-19: the provider's remaining count caps today's spending only when it
- * was observed today — an older report says nothing about the rolling window
- * as it stands now.
+ * SPEC-008 BR-008-27 (#271): how long a 429 holds quote requests. brapi also
+ * enforces a per-minute limit (and one request in flight), and answers a
+ * burst with the same status; holding a whole day for that would be wrong. So
+ * the hold runs to the next session only when the plan's **quota** is
+ * exhausted — `x-ratelimit-remaining` is 0, or absent so that nothing says
+ * otherwise. With quota left it is `retry-after` alone (60 s if absent).
  */
-export function remainingObservedToday(
+export const RATE_LIMIT_FALLBACK_HOLD_SECONDS = 60;
+
+export function refusalHoldUntil(
+  now: Date,
+  quota: ProviderQuotaReport | undefined,
+  retryAfterSeconds: number | undefined,
+  nextOpen: Date | null,
+): Date {
+  const exhausted = quota?.remaining === undefined || quota.remaining <= 0;
+  if (exhausted) return holdUntil(now, retryAfterSeconds, nextOpen);
+  const seconds =
+    retryAfterSeconds !== undefined && retryAfterSeconds > 0
+      ? retryAfterSeconds
+      : RATE_LIMIT_FALLBACK_HOLD_SECONDS;
+  return new Date(now.getTime() + seconds * 1000);
+}
+
+/**
+ * BR-008-19: the provider's remaining count caps spending. Observed today it is
+ * authoritative. A report from an earlier day still binds when it was at or
+ * below the on-demand reserve — the window had no room then and nothing newer
+ * says it has since — until it is older than the window itself, when the quota
+ * it described has rolled off. A newer report simply replaces it.
+ */
+export function bindingProviderRemaining(
   observation: ProviderQuotaObservation | null,
+  now: Date,
+  windowDays: number,
+  reserve: number,
   isSameBusinessDay: (instant: Date) => boolean,
 ): number | null {
   if (observation === null || observation.remaining === undefined) return null;
-  return isSameBusinessDay(observation.observedAt) ? observation.remaining : null;
+  if (isSameBusinessDay(observation.observedAt)) return observation.remaining;
+  const windowMs = windowDays * 24 * 60 * 60 * 1000;
+  if (now.getTime() - observation.observedAt.getTime() >= windowMs) return null;
+  return observation.remaining <= reserve ? observation.remaining : null;
 }

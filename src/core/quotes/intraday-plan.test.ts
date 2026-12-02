@@ -24,6 +24,7 @@ function input(overrides: Partial<IntradayPlanInput> = {}): IntradayPlanInput {
     sessionMinutes: 420,
     cadenceFloorMinutes: 30,
     indexCallsPerDay: 1,
+    indexCallPending: false,
     rankedAssetIds: ids(63),
     ...overrides,
   };
@@ -155,5 +156,29 @@ describe('intraday spacing and freshness (BR-008-15/22) — one derivation', () 
 
   it('the floor wins here too', () => {
     expect(intradayFreshnessMinutes({ ...timing, pollsPerAsset: 28 })).toBe(35);
+  });
+});
+
+describe('the IBOV slot (BR-008-21, #271)', () => {
+  it('polling leaves the index request its slot while it is pending; the index may take it', () => {
+    const plan = planIntraday(input({ indexCallPending: true }));
+    expect(plan.todayCap).toBe(42);
+    expect(plan.pollCap).toBe(41);
+    expect(plan.canSpend(40)).toBe(true);
+    expect(plan.canSpend(41)).toBe(false);
+    expect(plan.canSpendIndex(41)).toBe(true);
+    expect(plan.canSpendIndex(42)).toBe(false);
+  });
+
+  it('once the index request is done, polling may use the whole cap', () => {
+    const plan = planIntraday(input({ indexCallPending: false }));
+    expect(plan.pollCap).toBe(42);
+    expect(plan.canSpend(41)).toBe(true);
+  });
+
+  it('a spent day leaves no slot to reserve and the pending index cannot go negative', () => {
+    const plan = planIntraday(input({ indexCallPending: true, usedInWindowBeforeToday: 900 }));
+    expect(plan.pollCap).toBe(0);
+    expect(plan.canSpendIndex(0)).toBe(false);
   });
 });

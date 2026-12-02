@@ -5,8 +5,6 @@ import { users } from '@/db/schema/users';
 import { positions } from '@/db/schema/positions';
 import { opportunityRules } from '@/db/schema/opportunity';
 import { latestQuotes, priceQuotes } from '@/db/schema/market';
-import { BusinessDate } from '@/core/shared/clock';
-import { officialCloseIsShown } from '@/core/quotes/price-tier';
 import { Money } from '@/core/shared/money';
 import { UserId } from '@/core/shared/ids';
 import type { Asset, PollingPriorityInput, PollingPriorityPort } from '@/core/quotes/ports';
@@ -23,10 +21,10 @@ import type { Asset, PollingPriorityInput, PollingPriorityPort } from '@/core/qu
  * (AR-11) — a fact being *gathered*, nothing written. `latest_quotes` and
  * `price_quotes` are shared (AR-15) and read once, outside any tenant.
  *
- * **Which price.** The newer of the intraday quote and the latest official
- * close, by São Paulo day — the same rule valuation applies (BR-008-24,
- * `core/valuation/listed.ts`): on the same day the official close wins. An asset
- * nothing prices has a `null` value and ranks last. Money is `Money`/decimal
+ * **Which price.** The latest official close (BR-008-22 "position market
+ * value" is ranked on the stable price, so the set does not churn mid-day); an
+ * asset with no close yet falls back to its intraday quote, and one nothing
+ * prices has a `null` value and ranks last. Money is `Money`/decimal
  * throughout (AR-06); nothing here becomes a JS number.
  */
 export class DrizzlePollingPriorityRepository implements PollingPriorityPort {
@@ -110,14 +108,16 @@ export class DrizzlePollingPriorityRepository implements PollingPriorityPort {
     }));
   }
 
+  /**
+   * The last official close; the intraday quote only for an asset that has no
+   * close at all yet. A ranking by intraday value would reorder the set as the
+   * day's prices move, swapping assets in and out of it mid-session; the close
+   * is the one price that does not change until the next day's file.
+   */
   private unitPrice(
     quote: { price: Money; quotedAt: Date } | undefined,
     close: { date: string; close: Money } | undefined,
   ): Money | null {
-    if (quote === undefined) return close?.close ?? null;
-    if (close === undefined) return quote.price;
-    return officialCloseIsShown(quote.quotedAt, BusinessDate.of(close.date))
-      ? close.close
-      : quote.price;
+    return close?.close ?? quote?.price ?? null;
   }
 }

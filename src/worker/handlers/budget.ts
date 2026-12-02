@@ -2,8 +2,6 @@ import { db as globalDb, type Database } from '@/db/client';
 import { logger } from '@/lib/logger';
 import { clearRuntimeState, getRuntimeStateRow } from '@/config/runtime-state';
 import { evaluateBudget } from '@/core/quotes/evaluate-budget';
-import { planIntraday } from '@/core/quotes/intraday-plan';
-import { INDEX_CALLS_PER_DAY } from '@/core/quotes/budget';
 import { computePollingSet } from '@/core/quotes/polling-set';
 import { rankPollingSet } from '@/core/quotes/polling-priority';
 import { addDays, countTradingDays } from '@/core/quotes/trading-days';
@@ -14,8 +12,10 @@ import type {
   Clock,
   HeldAssetsPort,
   PollingPriorityPort,
+  QuoteRuntimeStatePort,
   TradingCalendar,
 } from '@/core/quotes/ports';
+import { loadIntradayPlan } from './intraday-plan-loader';
 import { buildQuotesComposition, resolveQuoteBudgetConfig } from './composition';
 
 /**
@@ -32,6 +32,7 @@ export interface BudgetHandlerDeps {
   readonly budgetCounter: BudgetCounterPort;
   readonly heldAssets: HeldAssetsPort;
   readonly priority: PollingPriorityPort;
+  readonly runtimeState: QuoteRuntimeStatePort;
 }
 
 /**
@@ -59,36 +60,44 @@ export async function handleBudgetCheck(overrides?: Partial<BudgetHandlerDeps>):
   const budgetCounter = overrides?.budgetCounter ?? composition.budgetCounter;
   const heldAssets = overrides?.heldAssets ?? new DrizzleHeldAssetsRepository(database);
   const priority = overrides?.priority ?? composition.priority;
+  const runtimeState = overrides?.runtimeState ?? composition.runtimeState;
   const config = await resolveQuoteBudgetConfig(database);
 
   const today = clock.today();
   const isTradingDay = (date: typeof today) => calendar.isTradingDay(date);
   const windowStart = addDays(today, -(config.quotaWindowDays - 1));
   const usage = await budgetCounter.usageBetween(windowStart, today);
-  const beforeToday = await budgetCounter.usageBetween(windowStart, addDays(today, -1));
 
   const pollingSetAssets = await catalog.findByIds(
     await computePollingSet({ heldAssets, catalog }),
   );
   const ranked = rankPollingSet(await priority.describe(pollingSetAssets));
   const tradingDaysInWindow = countTradingDays(isTradingDay, today, config.quotaWindowDays);
-
-  const plan = planIntraday({
-    requestQuota: config.requestQuota,
-    ondemandReservePct: config.ondemandReservePct,
-    tradingDaysInWindow,
-    usedInWindowBeforeToday: beforeToday.scheduled,
-    usedToday: 0,
-    providerRemaining: null,
-    pollsPerAsset: config.intradayPollsPerAsset,
-    sessionMinutes: calendar.regularSessionMinutes(),
-    cadenceFloorMinutes: config.cadenceMinutes,
-    indexCallsPerDay: INDEX_CALLS_PER_DAY,
+  const { plan } = await loadIntradayPlan({
+    clock,
+    calendar,
+    budgetCounter,
+    runtimeState,
+    config,
     rankedAssetIds: ranked,
+    indexCallPending: false,
   });
+
+  // BR-008-19/21: what the provider says it has counted, while that report is
+  // still about the window we are measuring.
+  const observation = await runtimeState.getProviderQuota();
+  const windowMs = config.quotaWindowDays * 24 * 60 * 60 * 1000;
+  const providerUsed =
+    observation !== null &&
+    observation.limit !== undefined &&
+    observation.remaining !== undefined &&
+    clock.now().getTime() - observation.observedAt.getTime() < windowMs
+      ? Math.max(0, observation.limit - observation.remaining)
+      : null;
 
   const evaluation = evaluateBudget({
     usage,
+    providerUsed,
     requestQuota: config.requestQuota,
     budgetAlertPct: config.budgetAlertPct,
     tradingDaysElapsed: countTradingDays(isTradingDay, windowStart, config.quotaWindowDays),
@@ -97,7 +106,10 @@ export async function handleBudgetCheck(overrides?: Partial<BudgetHandlerDeps>):
     pollingSetSize: ranked.length,
   });
 
-  if (evaluation.alertCrossed) {
+  // Both alerts are raised once per São Paulo day, not once per `budget.check`:
+  // the marker lives in runtime state, so a restart does not repeat them.
+  if (evaluation.alertCrossed && (await runtimeState.getMarker('alert_threshold')) !== today) {
+    await runtimeState.setMarker('alert_threshold', today);
     logger.warn(
       {
         queue: 'budget.check',
@@ -105,12 +117,14 @@ export async function handleBudgetCheck(overrides?: Partial<BudgetHandlerDeps>):
         projectedWindowUsage: evaluation.projectedWindowUsage,
         requestQuota: config.requestQuota,
         windowDays: config.quotaWindowDays,
+        providerUsed,
       },
       'SPEC-008 BR-008-21: quote budget alert threshold crossed',
     );
   }
 
-  if (evaluation.intradaySetShort) {
+  if (evaluation.intradaySetShort && (await runtimeState.getMarker('alert_shortfall')) !== today) {
+    await runtimeState.setMarker('alert_shortfall', today);
     logger.warn(
       {
         queue: 'budget.check',
