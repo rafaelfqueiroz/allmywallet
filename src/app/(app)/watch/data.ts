@@ -138,7 +138,7 @@ export async function loadWatchView(userId: UserId): Promise<WatchView> {
 
       const [assets, quotesByAsset, lastSentByRule] = await Promise.all([
         deps.catalog.findByIds(relevantAssetIds),
-        deps.quotes.latestFor(relevantAssetIds),
+        deps.quotes.latestFor(relevantAssetIds, dailyQuoteFloor),
         deps.notificationLog.lastSentAtByRule(ruleIds),
       ]);
       const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
@@ -278,7 +278,7 @@ async function evaluateHeldRules(
 
       const assetIds = active.map((rule) => rule.assetId);
       const [quotesByAsset, assets] = await Promise.all([
-        deps.quotes.latestFor(assetIds),
+        deps.quotes.latestFor(assetIds, dailyQuoteFloor),
         deps.catalog.findByIds(assetIds),
       ]);
       const assetsById = new Map(assets.map((asset) => [asset.id, asset]));

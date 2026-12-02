@@ -127,7 +127,7 @@ export async function evaluateOpportunities(
   const ruleIds = rules.map((rule) => rule.id);
 
   const [quotesByAsset, lastSentByRule, assets, consent] = await Promise.all([
-    deps.quotes.latestFor(ruleAssetIds),
+    deps.quotes.latestFor(ruleAssetIds, options.dailyQuoteFloor),
     deps.notificationLog.lastSentAtByRule(ruleIds),
     deps.catalog.findByIds(ruleAssetIds),
     deps.consents.findByPurpose(userId, 'email_reminders'),

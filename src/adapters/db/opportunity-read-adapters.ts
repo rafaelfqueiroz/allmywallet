@@ -4,7 +4,9 @@ import type { Tx } from '@/db/tenant';
 import { latestQuotes, priceQuotes } from '@/db/schema/market';
 import { positions } from '@/db/schema/positions';
 import { assets } from '@/db/schema/assets';
+import { BusinessDate } from '@/core/shared/clock';
 import { AssetId, type UserId } from '@/core/shared/ids';
+import { officialCloseIsShown } from '@/core/quotes/price-tier';
 import { Quantity } from '@/core/shared/money';
 import type { AssetClass } from '@/core/quotes/ports';
 import type { HeldAssetReader, StoredQuote, StoredQuoteReader } from '@/core/opportunity/ports';
@@ -36,16 +38,19 @@ export class DrizzleStoredQuoteReader implements StoredQuoteReader {
    */
   constructor(private readonly db: Database | Tx) {}
 
-  async latestFor(assetIds: readonly AssetId[]): Promise<ReadonlyMap<AssetId, StoredQuote>> {
+  async latestFor(
+    assetIds: readonly AssetId[],
+    dailyQuoteFloor: BusinessDate,
+  ): Promise<ReadonlyMap<AssetId, StoredQuote>> {
     if (assetIds.length === 0) return new Map();
     const rows = await this.db
       .select()
       .from(latestQuotes)
       .where(inArray(latestQuotes.assetId, [...assetIds]));
 
-    const result = new Map<AssetId, StoredQuote>();
+    const intraday = new Map<AssetId, StoredQuote>();
     for (const row of rows) {
-      result.set(AssetId.of(row.assetId), {
+      intraday.set(AssetId.of(row.assetId), {
         price: row.price,
         quotedAt: row.quotedAt,
         fetchedAt: row.fetchedAt,
@@ -55,36 +60,33 @@ export class DrizzleStoredQuoteReader implements StoredQuoteReader {
     }
 
     /*
-     * BR-018-02 admits Tesouro Direto, and Tesouro Direto has **no row in
-     * `latest_quotes`, ever**: `derivePollingSet` polls only
-     * stock/FII/BDR/ETF (SPEC-008 BR-008-11, `core/quotes/polling-set.ts`)
-     * and `tesouro.sync` writes the daily file into `price_quotes` instead.
-     * Reading only the table above would therefore hand every Tesouro rule a
-     * `null` quote for the rest of time — a rule the product offers, accepts,
-     * and can never evaluate. That is exactly the failure this spec's own Out
-     * of Scope section refuses ("offering one would ship a rule that silently
-     * never fires"), and it would be invisible: the badge would just read
-     * "sem cotação válida" forever.
+     * The latest official close of every asset, any class, newest first per
+     * asset. Two things need it:
      *
-     * So a **daily-priced** asset with no intraday quote falls back to its
-     * most recent published close — the same row `core/valuation/tesouro.ts`
-     * prices the position from, which is what BR-018-14 requires: one stored
-     * price, so no two screens can disagree.
+     * 1. **Tesouro Direto** (BR-018-02) has **no row in `latest_quotes`, ever**:
+     *    `derivePollingSet` polls only stock/FII/BDR/ETF (SPEC-008 BR-008-11)
+     *    and `tesouro.sync` writes the daily file into `price_quotes` instead.
+     *    Without the fallback every Tesouro rule would read `unknown` for the
+     *    rest of time — a rule the product offers, accepts, and can never
+     *    evaluate. It is priced at its latest published close, the same row
+     *    `core/valuation/tesouro.ts` uses (BR-018-14: one stored price).
      *
-     * **The class filter is load-bearing, and an earlier version of this
-     * method did not have it.** A bare "no intraday row, but a close exists"
-     * test catches far more than Tesouro: a stock added while the budget was
-     * exhausted, or one dropped from the polling set after a delisting, has
-     * no `latest_quotes` row either. Falling those back to a three-week-old
-     * close tagged `daily` handed them a tier `evaluate.ts` times far more
-     * leniently, and AC-16 — "an asset whose quote is stale shows the unknown
-     * state and sends nothing" — stopped holding for exactly the assets this
-     * spec is mostly about. An intraday-priced asset with no intraday quote
-     * has no usable price, and `null` is the honest answer for it.
+     * 2. **A listed asset outside the intraday set** (SPEC-008 BR-008-24,
+     *    #271). The budget buys intraday quotes for a ranked subset; the rest
+     *    keep an old `latest_quotes` row while COTAHIST keeps publishing their
+     *    close, which is the price valuation shows. When that close is on a
+     *    later day than the quote (`officialCloseIsShown`, valuation's own
+     *    rule) it is returned as the `daily` tier, so the watch screen and
+     *    Patrimônio price the asset alike.
+     *
+     * **The guard that an intraday-priced asset with no intraday row and only
+     * an *old* close stays absent is load-bearing** (AC-16): a stock added while
+     * the budget was exhausted, or dropped from the polling set, has no
+     * `latest_quotes` row, and a weeks-old close handed to it as a `daily`
+     * quote would be timed leniently. A listed asset with no intraday row is
+     * therefore priced at its close only when that close is no older than
+     * `dailyQuoteFloor`, the previous trading day.
      */
-    const missing = [...assetIds].filter((assetId) => !result.has(assetId));
-    if (missing.length === 0) return result;
-
     const closes = await this.db
       .select({
         assetId: priceQuotes.assetId,
@@ -95,19 +97,27 @@ export class DrizzleStoredQuoteReader implements StoredQuoteReader {
       })
       .from(priceQuotes)
       .innerJoin(assets, eq(assets.id, priceQuotes.assetId))
-      .where(
-        and(
-          inArray(priceQuotes.assetId, missing),
-          inArray(assets.assetClass, DAILY_PRICED_CLASSES),
-        ),
-      )
+      .where(inArray(priceQuotes.assetId, [...assetIds]))
       .orderBy(priceQuotes.assetId, desc(priceQuotes.date));
 
+    const result = new Map(intraday);
+    const seen = new Set<AssetId>();
     for (const row of closes) {
       const assetId = AssetId.of(row.assetId);
       // Ordered newest-first per asset, so the first row seen for an asset is
       // its latest close and every later one is history.
-      if (result.has(assetId)) continue;
+      if (seen.has(assetId)) continue;
+      seen.add(assetId);
+
+      const closeDate = BusinessDate.of(row.date);
+      const quote = intraday.get(assetId);
+      const dailyPriced = (DAILY_PRICED_CLASSES as readonly string[]).includes(row.assetClass);
+      const useClose = dailyPriced
+        ? quote === undefined
+        : quote === undefined
+          ? !BusinessDate.isBefore(closeDate, dailyQuoteFloor)
+          : officialCloseIsShown(quote.quotedAt, closeDate);
+      if (!useClose) continue;
       result.set(assetId, {
         price: row.close,
         quotedAt: closeInstant(row.date),

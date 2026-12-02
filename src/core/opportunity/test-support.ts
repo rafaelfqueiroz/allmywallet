@@ -1,3 +1,4 @@
+import type { BusinessDate } from '@/core/shared/clock';
 import { FakeClock } from '@/core/shared/clock';
 import { AssetId, ConsentId, OpportunityRuleId, UserId } from '@/core/shared/ids';
 import type { OpportunityNotificationId } from '@/core/shared/ids';
@@ -218,7 +219,10 @@ export class FakeStoredQuoteReader implements StoredQuoteReader {
     this.#quotes.set(assetId, quote);
   }
 
-  async latestFor(assetIds: readonly AssetId[]): Promise<ReadonlyMap<AssetId, StoredQuote>> {
+  async latestFor(
+    assetIds: readonly AssetId[],
+    _dailyQuoteFloor?: BusinessDate,
+  ): Promise<ReadonlyMap<AssetId, StoredQuote>> {
     this.calls += 1;
     const result = new Map<AssetId, StoredQuote>();
     for (const assetId of assetIds) {
