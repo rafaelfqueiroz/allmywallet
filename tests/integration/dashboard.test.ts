@@ -382,7 +382,7 @@ describe('#98 — the dashboard read model (integration)', () => {
       expect(summary.freshness.quotedAt).toBeNull();
       expect(summary.freshness.valuationAsOf).toBe('2026-03-20');
       // The resolved `quotes.cadence_minutes` default (SPEC-002).
-      expect(summary.freshness.delayMinutes).toBeGreaterThan(0);
+      expect(summary.freshness.updateEveryMinutes).toBeGreaterThan(0);
     });
 
     it('reports the freshest quote instant behind the holdings', async () => {
@@ -393,6 +393,33 @@ describe('#98 — the dashboard read model (integration)', () => {
       const { summary } = await load();
 
       expect(summary.freshness.quotedAt?.toISOString()).toBe('2026-03-20T16:45:00.000Z');
+    });
+
+    /**
+     * SPEC-008 BR-008-24 (#271) — the header names the tier that priced the
+     * scope. A close on a later day than the newest intraday quote is the tier;
+     * on the same day the quote's own instant stays (and `quotedAt` always
+     * stays the live-quote instant, as the tests above need).
+     */
+    it('names the official close when it is on a later day than the newest quote', async () => {
+      await seedPosition(petr, '100', '32.15', '3215');
+      await seedClose(petr, '2026-03-20', '38.42');
+      await seedLatestQuote(petr, '2026-03-10T16:45:00Z');
+
+      const { summary } = await load();
+
+      expect(summary.freshness.officialCloseAt).toBe('2026-03-20');
+      expect(summary.freshness.quotedAt?.toISOString()).toBe('2026-03-10T16:45:00.000Z');
+    });
+
+    it('keeps the quote stamp when the close is on the same day', async () => {
+      await seedPosition(petr, '100', '32.15', '3215');
+      await seedClose(petr, '2026-03-20', '38.42');
+      await seedLatestQuote(petr, '2026-03-20T16:45:00Z');
+
+      const { summary } = await load();
+
+      expect(summary.freshness.officialCloseAt).toBeNull();
     });
 
     it('is stale before the first import, with no number of days', async () => {

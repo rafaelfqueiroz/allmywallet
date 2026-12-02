@@ -94,7 +94,7 @@ const LABELS: ReadonlyMap<AssetId, AssetLabel> = new Map([
 function input(overrides: Partial<DashboardSummaryInput> & { query: ReportQueryResult }) {
   return {
     quotedAt: null,
-    delayMinutes: 30,
+    updateEveryMinutes: 30,
     lastImportAt: day('2026-09-10'),
     earliestSnapshot: null,
     monthEnd: null,
@@ -528,11 +528,21 @@ describe('freshness (BR-005-27/28, BR-008-04, BR-013-13)', () => {
     const quotedAt = new Date('2026-09-12T17:05:00Z');
     const query = await queryFor([{ assetId: PETR }]);
 
-    const summary = buildDashboardSummary(input({ query, quotedAt, delayMinutes: 30 }));
+    const summary = buildDashboardSummary(input({ query, quotedAt, updateEveryMinutes: 30 }));
 
     expect(summary.freshness.valuationAsOf).toBe(TODAY);
     expect(summary.freshness.quotedAt).toBe(quotedAt);
-    expect(summary.freshness.delayMinutes).toBe(30);
+    expect(summary.freshness.updateEveryMinutes).toBe(30);
+    expect(summary.freshness.officialCloseAt).toBeNull();
+  });
+
+  it('BR-008-24: carries the official close date the scope is priced at when the loader found one', async () => {
+    const query = await queryFor([{ assetId: PETR }]);
+    const officialCloseAt = BusinessDate.of('2026-09-11');
+
+    const summary = buildDashboardSummary(input({ query, officialCloseAt }));
+
+    expect(summary.freshness.officialCloseAt).toBe('2026-09-11');
   });
 
   it('leaves the quote instant null when nothing held is priced by a live quote', async () => {

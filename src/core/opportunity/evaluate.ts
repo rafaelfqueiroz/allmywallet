@@ -19,6 +19,7 @@ import type { OpportunityRule, OpportunityState, StoredQuote } from '@/core/oppo
 
 export interface EvaluationTiming {
   readonly sessionOpen: boolean;
+  /** The intraday freshness threshold (`intradayFreshnessMinutes`, SPEC-008 BR-008-15). */
   readonly cadenceMinutes: number;
   readonly now: Date;
   /**

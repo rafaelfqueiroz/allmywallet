@@ -1,10 +1,5 @@
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
-import {
-  SystemClock,
-  businessDateInSaoPaulo,
-  type BusinessDate,
-  type Clock,
-} from '@/core/shared/clock';
+import { SystemClock, businessDateInSaoPaulo, BusinessDate, type Clock } from '@/core/shared/clock';
 import { AssetId, InstitutionId, WalletId, type UserId } from '@/core/shared/ids';
 import { Money, Quantity, sumQuantity } from '@/core/shared/money';
 import type { Transaction } from '@/core/ledger/transaction';
@@ -40,7 +35,7 @@ import { listCloseGapDatesForTenant } from '@/adapters/db/close-gap-repository';
 import type { AssetClass } from '@/core/quotes/ports';
 import { db } from '@/db/client';
 import { assets, institutions } from '@/db/schema/assets';
-import { latestQuotes } from '@/db/schema/market';
+import { latestQuotes, priceQuotes } from '@/db/schema/market';
 import { positions } from '@/db/schema/positions';
 import { importBatches, transactions } from '@/db/schema/transactions';
 import { dailyValuationSnapshots } from '@/db/schema/valuation';
@@ -549,6 +544,31 @@ export class DrizzleReportDataPort implements ReportDataPort {
       .orderBy(desc(latestQuotes.quotedAt))
       .limit(1);
     return rows[0]?.quotedAt ?? null;
+  }
+
+  /**
+   * SPEC-008 BR-008-24 (#271) — the newest official close behind a set of
+   * **listed** holdings (stock, FII, BDR, ETF — the classes that also have an
+   * intraday quote; a Tesouro or CDB close is its own daily tier, not a
+   * competitor to one). The header compares it to `latestQuoteAt`: an asset
+   * outside the intraday set keeps a weeks-old quote while COTAHIST keeps
+   * publishing its close, and the screen should name the tier that priced it.
+   * Kept separate from `latestQuoteAt`, which stays the live-quote instant.
+   */
+  async latestOfficialCloseDate(assetIds: readonly AssetId[]): Promise<BusinessDate | null> {
+    if (assetIds.length === 0) return null;
+    const rows = await db
+      .select({ date: sql<string>`MAX(${priceQuotes.date})` })
+      .from(priceQuotes)
+      .innerJoin(assets, eq(assets.id, priceQuotes.assetId))
+      .where(
+        and(
+          inArray(priceQuotes.assetId, [...assetIds]),
+          inArray(assets.assetClass, ['stock', 'fii', 'bdr', 'etf']),
+        ),
+      );
+    const date = rows[0]?.date;
+    return date ? BusinessDate.of(date) : null;
   }
 
   /**

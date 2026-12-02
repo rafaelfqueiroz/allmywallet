@@ -152,7 +152,8 @@
       "valuation": "Valores de {date}",
       "quotedAt": "Cotação intradiária mais recente: {timestamp}",
       "noQuote": "Nenhuma cotação de mercado por trás destes valores",
-      "delay": "Atraso de até {minutes} minutos — nunca em tempo real",
+      "officialClose": "Preço pelo fechamento oficial de {date}",
+      "delay": "Cotações atualizadas a cada cerca de {minutes} min, com cerca de {providerDelay} min de atraso do provedor — nunca em tempo real",
       "lastImport": "Última importação: {date}",
       "neverImported": "Nenhum extrato importado ainda"
     },

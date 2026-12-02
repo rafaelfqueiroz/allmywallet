@@ -14,7 +14,8 @@ export interface RefreshPortfolioResult {
 
 export interface RefreshPortfolioOptions {
   readonly cadenceMinutes: number;
-  readonly monthlyQuota: number;
+  readonly requestQuota: number;
+  readonly quotaWindowDays: number;
   readonly ondemandReservePct: number;
 }
 
@@ -46,7 +47,8 @@ export async function refreshPortfolioQuotes(
     // cadence-age staleness so "refresh" actually means something.
     const result = await getQuote(ports, asset.code, {
       cadenceMinutes: options.cadenceMinutes,
-      monthlyQuota: options.monthlyQuota,
+      requestQuota: options.requestQuota,
+      quotaWindowDays: options.quotaWindowDays,
       ondemandReservePct: options.ondemandReservePct,
       onDemand: true,
       userId,

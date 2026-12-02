@@ -1,4 +1,5 @@
-import { resolveConfig } from '@/config/resolve';
+import { PROVIDER_DELAY_MINUTES } from '@/core/quotes/intraday-plan';
+import { resolveIntradayTiming } from '@/adapters/quotes/intraday-freshness';
 import { SystemClock, type Clock } from '@/core/shared/clock';
 import type { AssetId, OpportunityRuleId, UserId } from '@/core/shared/ids';
 import type { Money } from '@/core/shared/money';
@@ -92,7 +93,7 @@ export interface WatchView {
   readonly ineligible: readonly WatchIneligibleAsset[];
   /** BR-018-03 — rules kept through a closed position, paused rather than deleted. */
   readonly retained: readonly WatchRetainedRule[];
-  /** BR-018-15/19 — the same `quotes.cadence_minutes` SPEC-008 polls at, for the delay disclosure. */
+  /** BR-018-15/19 — the provider's own quote delay, for the delay disclosure. */
   readonly delayMinutes: number;
   /** BR-018-25/26 — whether `email_reminders` is currently granted, so the page can point at `/privacy` rather than imply email is on when it is off. */
   readonly emailConsented: boolean;
@@ -113,13 +114,13 @@ export async function loadWatchView(userId: UserId): Promise<WatchView> {
     async (tx) => {
       const deps = buildWatchDeps(tx, userId);
 
-      const [held, allRules, cadenceCfg, consent] = await Promise.all([
+      const [held, allRules, timing, consent] = await Promise.all([
         deps.heldAssets.listHeld(),
         deps.rules.listAll(),
         // BR-018-14: the exact key SPEC-008 polls at — reading a second,
         // feature-local cadence would let this screen disagree with the
         // worker about whether a quote is stale (BR-018-16).
-        resolveConfig('quotes.cadence_minutes', { db: tx, userId }),
+        resolveIntradayTiming(tx, userId),
         deps.consents.findByPurpose(userId, 'email_reminders'),
       ]);
 
@@ -137,7 +138,7 @@ export async function loadWatchView(userId: UserId): Promise<WatchView> {
 
       const [assets, quotesByAsset, lastSentByRule] = await Promise.all([
         deps.catalog.findByIds(relevantAssetIds),
-        deps.quotes.latestFor(relevantAssetIds),
+        deps.quotes.latestFor(relevantAssetIds, dailyQuoteFloor),
         deps.notificationLog.lastSentAtByRule(ruleIds),
       ]);
       const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
@@ -158,7 +159,7 @@ export async function loadWatchView(userId: UserId): Promise<WatchView> {
           const quote = quotesByAsset.get(holding.assetId) ?? null;
           const evaluated = evaluateRule(rule, quote, {
             sessionOpen,
-            cadenceMinutes: cadenceCfg.value,
+            cadenceMinutes: timing.freshnessMinutes,
             now,
             dailyQuoteFloor,
           });
@@ -209,7 +210,7 @@ export async function loadWatchView(userId: UserId): Promise<WatchView> {
         available,
         ineligible,
         retained,
-        delayMinutes: cadenceCfg.value,
+        delayMinutes: PROVIDER_DELAY_MINUTES,
         emailConsented:
           consent !== null && consent.grantedAt !== null && consent.revokedAt === null,
       };
@@ -251,10 +252,10 @@ async function evaluateHeldRules(
     userId,
     async (tx) => {
       const deps = buildWatchDeps(tx, userId);
-      const [rules, held, cadenceCfg] = await Promise.all([
+      const [rules, held, timing] = await Promise.all([
         deps.rules.listAll(),
         deps.heldAssets.listHeld(),
-        resolveConfig('quotes.cadence_minutes', { db: tx, userId }),
+        resolveIntradayTiming(tx, userId),
       ]);
 
       /*
@@ -277,7 +278,7 @@ async function evaluateHeldRules(
 
       const assetIds = active.map((rule) => rule.assetId);
       const [quotesByAsset, assets] = await Promise.all([
-        deps.quotes.latestFor(assetIds),
+        deps.quotes.latestFor(assetIds, dailyQuoteFloor),
         deps.catalog.findByIds(assetIds),
       ]);
       const assetsById = new Map(assets.map((asset) => [asset.id, asset]));
@@ -291,7 +292,7 @@ async function evaluateHeldRules(
           name: asset?.name ?? '—',
           evaluated: evaluateRule(rule, quote, {
             sessionOpen,
-            cadenceMinutes: cadenceCfg.value,
+            cadenceMinutes: timing.freshnessMinutes,
             now,
             dailyQuoteFloor,
           }),

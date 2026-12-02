@@ -1,4 +1,5 @@
 import type { BusinessDate } from '@/core/shared/clock';
+import { Money } from '@/core/shared/money';
 import { AssetId } from '@/core/shared/ids';
 import type { UserId } from '@/core/shared/ids';
 import { err, ok, type Result } from '@/core/shared/result';
@@ -10,6 +11,9 @@ import type {
   BudgetCounterPort,
   BudgetKind,
   BudgetUsage,
+  ProviderQuotaObservation,
+  QuoteMarker,
+  QuoteRuntimeStatePort,
   CloseGap,
   CloseGapRepositoryPort,
   LatestCloseDatePort,
@@ -21,6 +25,8 @@ import type {
   OfficialClose,
   OfficialClosesFile,
   OfficialCloseSource,
+  PollingPriorityInput,
+  PollingPriorityPort,
   PriceQuote,
   QuoteProvider,
   QuoteProviderResult,
@@ -354,24 +360,73 @@ export class FakeUnofficialClosesPort implements UnofficialClosesPort {
 }
 
 export class FakeBudgetCounter implements BudgetCounterPort {
-  private readonly usage = new Map<string, BudgetUsage>();
-  incrementCalls: { yearMonth: string; kind: BudgetKind }[] = [];
+  private readonly perDay = new Map<string, BudgetUsage>();
+  incrementCalls: { date: BusinessDate; kind: BudgetKind }[] = [];
 
-  seed(yearMonth: string, usage: BudgetUsage): void {
-    this.usage.set(yearMonth, usage);
+  /** Sets one day's counts. */
+  seed(date: string, usage: BudgetUsage): void {
+    this.perDay.set(date, usage);
   }
 
-  async getUsage(yearMonth: string): Promise<BudgetUsage> {
-    return this.usage.get(yearMonth) ?? { scheduled: 0, ondemand: 0 };
+  async usageBetween(from: BusinessDate, to: BusinessDate): Promise<BudgetUsage> {
+    let scheduled = 0;
+    let ondemand = 0;
+    for (const [date, usage] of this.perDay) {
+      if (date < from || date > to) continue;
+      scheduled += usage.scheduled;
+      ondemand += usage.ondemand;
+    }
+    return { scheduled, ondemand };
   }
 
-  async increment(yearMonth: string, kind: BudgetKind): Promise<void> {
-    this.incrementCalls.push({ yearMonth, kind });
-    const current = this.usage.get(yearMonth) ?? { scheduled: 0, ondemand: 0 };
-    this.usage.set(yearMonth, {
+  async increment(date: BusinessDate, kind: BudgetKind): Promise<void> {
+    this.incrementCalls.push({ date, kind });
+    const current = this.perDay.get(date) ?? { scheduled: 0, ondemand: 0 };
+    this.perDay.set(date, {
       scheduled: current.scheduled + (kind === 'scheduled' ? 1 : 0),
       ondemand: current.ondemand + (kind === 'ondemand' ? 1 : 0),
     });
+  }
+}
+
+export class FakeQuoteRuntimeState implements QuoteRuntimeStatePort {
+  holdUntil: Date | null = null;
+  holdReason: string | null = null;
+  quota: ProviderQuotaObservation | null = null;
+
+  async getHoldUntil(): Promise<Date | null> {
+    return this.holdUntil;
+  }
+
+  async setHoldUntil(until: Date, reason: string): Promise<void> {
+    this.holdUntil = until;
+    this.holdReason = reason;
+  }
+
+  async clearHold(): Promise<void> {
+    this.holdUntil = null;
+  }
+
+  async getProviderQuota(): Promise<ProviderQuotaObservation | null> {
+    return this.quota;
+  }
+
+  async setProviderQuota(observation: ProviderQuotaObservation): Promise<void> {
+    this.quota = observation;
+  }
+
+  async clearProviderQuota(): Promise<void> {
+    this.quota = null;
+  }
+
+  readonly markers = new Map<QuoteMarker, string>();
+
+  async getMarker(name: QuoteMarker): Promise<string | null> {
+    return this.markers.get(name) ?? null;
+  }
+
+  async setMarker(name: QuoteMarker, value: string): Promise<void> {
+    this.markers.set(name, value);
   }
 }
 
@@ -407,5 +462,29 @@ export class FakeTesouroPriceProvider implements TesouroPriceProvider {
 
   async fetchDailyPrices(): Promise<Result<readonly TesouroPricePoint[], DomainError>> {
     return ok(this.points);
+  }
+}
+
+/**
+ * TS-02 (#271) — `PollingPriorityPort` with the facts handed in per asset code.
+ * Anything not described is unwatched and unpriced, which ranks by code.
+ */
+export class FakePollingPriority implements PollingPriorityPort {
+  private readonly facts = new Map<string, { watched?: boolean; marketValue?: string }>();
+
+  set(code: string, facts: { watched?: boolean; marketValue?: string }): void {
+    this.facts.set(code, facts);
+  }
+
+  async describe(assets: readonly Asset[]): Promise<readonly PollingPriorityInput[]> {
+    return assets.map((asset) => {
+      const fact = this.facts.get(asset.code);
+      return {
+        assetId: asset.id,
+        code: asset.code,
+        watched: fact?.watched ?? false,
+        marketValue: fact?.marketValue === undefined ? null : Money.fromString(fact.marketValue),
+      };
+    });
   }
 }

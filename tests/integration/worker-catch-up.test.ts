@@ -105,7 +105,7 @@ describe('SPEC-021 worker-start catch-up (integration)', () => {
     await resetConsents(testDb.migrationUrl);
     await resetConfigState(testDb.migrationUrl);
     await migratorPool.query(
-      'TRUNCATE daily_valuation_snapshots, quote_budget_usage, index_series, price_quote_gaps, price_quotes, latest_quotes RESTART IDENTITY CASCADE',
+      'TRUNCATE daily_valuation_snapshots, quote_budget_usage, quote_budget_daily, index_series, price_quote_gaps, price_quotes, latest_quotes RESTART IDENTITY CASCADE',
     );
     await resetLedger(testDb.migrationUrl);
     await resetUsers(testDb.migrationUrl);

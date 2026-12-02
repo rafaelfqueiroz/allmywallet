@@ -105,7 +105,8 @@ export default async function PortfolioWalletsPage({ searchParams }: PageProps) 
           : {
               valuationAsOf: report.quotes.valuationAsOf,
               quotedAt: report.quotes.quotedAt,
-              delayMinutes: report.quotes.delayMinutes,
+              updateEveryMinutes: report.quotes.updateEveryMinutes,
+              officialCloseAt: report.quotes.officialCloseAt,
               lastImportAt,
             }
       }

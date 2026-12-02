@@ -19,6 +19,21 @@ import { assertNotPersonalDatabase } from '@/db/personal-guard';
  */
 const CONFIG_TABLES = ['config_overrides', 'runtime_state', 'audit_log'] as const;
 
+/**
+ * SPEC-008 (#271): the quote path's autonomous state — the refusal hold, the
+ * provider's last quota report and the once-a-day markers — lives in
+ * `runtime_state` beside rows other suites read. A suite that runs the poll or
+ * `bcb.sync` handlers clears these in `beforeEach` and `afterAll`: left behind
+ * on a shared database, a hold or a "IBOV already requested today" marker makes
+ * the next file's provider silently never called.
+ */
+export async function resetQuoteRuntimeState(migrationUrl: string): Promise<void> {
+  await truncate(
+    migrationUrl,
+    `DELETE FROM runtime_state WHERE key IN ('quotes.refusal_hold', 'quotes.provider_quota') OR key LIKE 'quotes.marker.%'`,
+  );
+}
+
 export async function resetConfigState(migrationUrl: string): Promise<void> {
   await truncate(migrationUrl, `TRUNCATE ${CONFIG_TABLES.join(', ')} RESTART IDENTITY CASCADE`);
 }

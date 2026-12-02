@@ -18,7 +18,7 @@ import {
 import { handleQuotesCloseCapture, handleQuotesPoll } from '@/worker/handlers/quotes';
 import type { OpportunityEvaluateJobPayload } from '@/worker/handlers/opportunity';
 import { applyMigrations, startTestDatabase, type TestDatabase } from '../support/postgres';
-import { resetConfigState } from '../support/reset';
+import { resetConfigState, resetQuoteRuntimeState } from '../support/reset';
 
 /**
  * SPEC-008 handler-level integration: real Postgres for the catalog/quote
@@ -45,6 +45,7 @@ describe('SPEC-008 quotes.poll / quotes.close-capture handlers (integration)', (
   }, 180_000);
 
   afterAll(async () => {
+    await resetQuoteRuntimeState(database.migrationUrl);
     // TS-34, the half this file was missing. `index_series`, `price_quotes`,
     // `latest_quotes`, `assets` and `quote_budget_usage` are global rows with
     // no tenant to scope them — truncating only in `beforeEach` protects this
@@ -55,7 +56,7 @@ describe('SPEC-008 quotes.poll / quotes.close-capture handlers (integration)', (
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -65,10 +66,11 @@ describe('SPEC-008 quotes.poll / quotes.close-capture handlers (integration)', (
   });
 
   beforeEach(async () => {
+    await resetQuoteRuntimeState(database.migrationUrl);
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -372,7 +374,14 @@ describe('SPEC-008 quotes.poll / quotes.close-capture handlers (integration)', (
     await handleQuotesPoll(deps); // simulated pg-boss retry, same instant
 
     expect(provider.callCount).toBe(1);
-    expect((await budgetCounter.getUsage('2026-03')).scheduled).toBe(1);
+    expect(
+      (
+        await budgetCounter.usageBetween(
+          BusinessDate.of('2026-03-16'),
+          BusinessDate.of('2026-03-16'),
+        )
+      ).scheduled,
+    ).toBe(1);
 
     /*
      * AR-19 for SPEC-008 is about the *provider*: the retry makes no second

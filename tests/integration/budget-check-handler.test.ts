@@ -1,27 +1,33 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from '@/db/schema';
-import { FakeClock } from '@/core/shared/clock';
+import { BusinessDate, FakeClock } from '@/core/shared/clock';
+import { logger } from '@/lib/logger';
+import { setRuntimeState } from '@/config/runtime-state';
 import type { AssetId } from '@/core/shared/ids';
 import { getEffectiveConfig } from '@/config/effective';
 import { setConfigValue, invalidateDeploymentCache } from '@/config/resolve';
 import { DrizzleAssetCatalogRepository } from '@/adapters/db/asset-catalog-repository';
 import { DrizzleQuoteBudgetCounter } from '@/adapters/db/quote-budget-counter';
-import { FakeHeldAssetsPort, FakeTradingCalendar } from '@/core/quotes/test-support';
+import { DrizzleQuoteRuntimeState } from '@/adapters/db/quote-runtime-state';
+import {
+  FakeHeldAssetsPort,
+  FakePollingPriority,
+  FakeTradingCalendar,
+} from '@/core/quotes/test-support';
 import { handleBudgetCheck } from '@/worker/handlers/budget';
 import { applyMigrations, startTestDatabase, type TestDatabase } from '../support/postgres';
-import { resetConfigState } from '../support/reset';
+import { resetConfigState, resetQuoteRuntimeState } from '../support/reset';
 
 /**
- * SPEC-008 BR-008-21/22/23 — the automatic-degradation loop, end to end
- * against real Postgres: `budget.check` writes `runtime_state`, and
- * `getEffectiveConfig` (SPEC-002's own operator-facing view) is what proves
- * an operator can tell the result apart from something they configured
- * themselves, and that it survives a simulated redeploy (a fresh read with
- * the deployment cache invalidated, exactly as a new process would see it).
+ * SPEC-008 BR-008-21/22/23 (#271) — `budget.check` over the rolling window,
+ * end to end against real Postgres: it alerts on consumption and on an intraday
+ * set smaller than the polling set, and it no longer degrades the cadence —
+ * a `quotes.cadence_minutes` row the retired ladder left in `runtime_state`
+ * is cleared, which `getEffectiveConfig` (SPEC-002's operator view) proves.
  */
-describe('SPEC-008 budget.check handler — cadence degradation (integration)', () => {
+describe('SPEC-008 budget.check handler — rolling window and intraday-set alert (integration)', () => {
   let database: TestDatabase;
   let pool: Pool;
   let db: ReturnType<typeof drizzle<typeof schema>>;
@@ -34,6 +40,7 @@ describe('SPEC-008 budget.check handler — cadence degradation (integration)', 
   }, 180_000);
 
   afterAll(async () => {
+    await resetQuoteRuntimeState(database.migrationUrl);
     await pool.end();
     await database.stop();
   });
@@ -42,22 +49,26 @@ describe('SPEC-008 budget.check handler — cadence degradation (integration)', 
     await resetConfigState(database.migrationUrl);
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
-      await migratorPool.query('TRUNCATE quote_budget_usage, assets RESTART IDENTITY CASCADE');
+      await migratorPool.query(
+        'TRUNCATE quote_budget_usage, quote_budget_daily, assets RESTART IDENTITY CASCADE',
+      );
     } finally {
       await migratorPool.end();
     }
     invalidateDeploymentCache();
   });
 
-  /** All March 2026 weekdays — 22 of them, close enough to the spec's "~21 trading days" reference to reproduce its ladder math. */
-  function marchWeekdays(): string[] {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** 2026-03-16 through 2026-04-14: 22 weekdays in the window. */
+  function windowWeekdays(): string[] {
     const days: string[] = [];
-    for (let day = 1; day <= 31; day += 1) {
-      const date = new Date(Date.UTC(2026, 2, day));
+    for (let offset = -29; offset < 30; offset += 1) {
+      const date = new Date(Date.UTC(2026, 2, 16 + offset));
       const weekday = date.getUTCDay();
-      if (weekday !== 0 && weekday !== 6) {
-        days.push(`2026-03-${String(day).padStart(2, '0')}`);
-      }
+      if (weekday !== 0 && weekday !== 6) days.push(date.toISOString().slice(0, 10));
     }
     return days;
   }
@@ -76,43 +87,121 @@ describe('SPEC-008 budget.check handler — cadence degradation (integration)', 
     return ids;
   }
 
-  it('degrades the cadence automatically once the held universe outgrows the operator setting, distinguishably from an operator change', async () => {
-    // 200 distinct held assets outgrows every rung of the default ladder
-    // (30/60/120 -> ~42/~80/~160 assets, per the spec's own reference table).
-    const heldIds = await seedHeldAssets(200);
-    const heldAssets = new FakeHeldAssetsPort(heldIds);
-    const calendar = new FakeTradingCalendar(marchWeekdays());
-    const catalog = new DrizzleAssetCatalogRepository(db);
-    const budgetCounter = new DrizzleQuoteBudgetCounter(db);
-
+  async function run(held: AssetId[]): Promise<void> {
     await handleBudgetCheck({
       database: db,
       clock: new FakeClock('2026-03-16T14:00:00Z'),
-      calendar,
-      catalog,
-      budgetCounter,
-      heldAssets,
+      calendar: new FakeTradingCalendar(windowWeekdays()),
+      catalog: new DrizzleAssetCatalogRepository(db),
+      budgetCounter: new DrizzleQuoteBudgetCounter(db),
+      heldAssets: new FakeHeldAssetsPort(held),
+      priority: new FakePollingPriority(),
     });
+  }
 
-    // BR-008-23: a fresh read, cache invalidated — simulates a new process
-    // (a redeploy) reading configuration from scratch.
-    invalidateDeploymentCache();
-    const effective = await getEffectiveConfig(db);
-    const cadence = effective.find((e) => e.key === 'quotes.cadence_minutes');
-    expect(cadence?.value).toBe(120); // the most conservative rung
-    expect(cadence?.source).toBe('runtime');
-    expect(cadence?.reason).toMatch(/BR-008-22/);
+  const warnings = (spy: { mock: { calls: unknown[][] } }): string[] =>
+    spy.mock.calls.map((call) => String(call[1]));
 
-    // The operator's own registry default is untouched — this is what makes
-    // the degradation distinguishable from something an operator configured:
-    // no config_overrides row exists for this key at all.
-    const operatorRows = await pool.query(
-      `SELECT 1 FROM config_overrides WHERE key = 'quotes.cadence_minutes' AND level = 'deployment'`,
+  it('BR-008-22: alerts when the intraday set is smaller than the polling set', async () => {
+    const warn = vi.spyOn(logger, 'warn');
+    await run(await seedHeldAssets(63));
+
+    expect(warnings(warn).some((m) => m.includes('BR-008-22: the intraday set is smaller'))).toBe(
+      true,
     );
-    expect(operatorRows.rowCount).toBe(0);
+    const call = warn.mock.calls.find((c) => String(c[1]).includes('BR-008-22'));
+    // Hand-computed: 900 / 22 trading days = 40; (40 - 1) / 3 = 13 assets for a 63-asset polling set.
+    expect(call?.[0]).toMatchObject({
+      intradaySetSize: 13,
+      pollingSetSize: 63,
+      dailyAllowance: 40,
+    });
   });
 
-  it('an operator-set cadence looks different from a system-degraded one in the same view', async () => {
+  it('BR-008-22: no alert when every held asset fits the intraday set', async () => {
+    const warn = vi.spyOn(logger, 'warn');
+    await run(await seedHeldAssets(13));
+    expect(warnings(warn).some((m) => m.includes('BR-008-22'))).toBe(false);
+  });
+
+  it('BR-008-21: alerts when the rolling window crosses the threshold, counting days inside it only', async () => {
+    const counter = new DrizzleQuoteBudgetCounter(db);
+    // 30-day window ending 2026-03-16 starts 2026-02-15; 2026-02-14 is outside it.
+    for (let i = 0; i < 300; i += 1)
+      await counter.increment(BusinessDate.of('2026-02-14'), 'scheduled');
+    const warn = vi.spyOn(logger, 'warn');
+    await run(await seedHeldAssets(5));
+    expect(warnings(warn).some((m) => m.includes('BR-008-21'))).toBe(false);
+
+    for (let i = 0; i < 700; i += 1)
+      await counter.increment(BusinessDate.of('2026-03-10'), 'scheduled');
+    await run(await seedHeldAssets(5));
+    const call = warn.mock.calls.find((c) => String(c[1]).includes('BR-008-21'));
+    expect(call?.[0]).toMatchObject({ requestQuota: 1000, windowDays: 30 });
+    expect(call?.[0]).toMatchObject({ consumptionPct: 70 });
+  });
+
+  it('BR-008-22/21: each alert is raised once per São Paulo day, surviving a restart', async () => {
+    const counter = new DrizzleQuoteBudgetCounter(db);
+    for (let i = 0; i < 800; i += 1)
+      await counter.increment(BusinessDate.of('2026-03-10'), 'scheduled');
+    const held = await seedHeldAssets(63);
+    const warn = vi.spyOn(logger, 'warn');
+
+    await run(held);
+    await run(held); // a later cycle the same day, fresh handler state
+    const count = (needle: string) => warnings(warn).filter((m) => m.includes(needle)).length;
+    expect(count('BR-008-21')).toBe(1);
+    expect(count('BR-008-22')).toBe(1);
+
+    // The next day both are raised again.
+    await handleBudgetCheck({
+      database: db,
+      clock: new FakeClock('2026-03-17T14:00:00Z'),
+      calendar: new FakeTradingCalendar(windowWeekdays()),
+      catalog: new DrizzleAssetCatalogRepository(db),
+      budgetCounter: new DrizzleQuoteBudgetCounter(db),
+      heldAssets: new FakeHeldAssetsPort(held),
+      priority: new FakePollingPriority(),
+    });
+    expect(count('BR-008-21')).toBe(2);
+    expect(count('BR-008-22')).toBe(2);
+  });
+
+  it('BR-008-19/21: consumption is the larger of our count and the provider’s limit − remaining', async () => {
+    // We counted nothing; brapi says 1000 - 100 = 900 of its window is spent.
+    await new DrizzleQuoteRuntimeState(db).setProviderQuota({
+      limit: 1000,
+      remaining: 100,
+      observedAt: new Date('2026-03-16T13:00:00Z'),
+    });
+    const warn = vi.spyOn(logger, 'warn');
+    await run(await seedHeldAssets(5));
+    const call = warn.mock.calls.find((c) => String(c[1]).includes('BR-008-21'));
+    expect(call?.[0]).toMatchObject({ consumptionPct: 90, providerUsed: 900 });
+  });
+
+  it('#271: clears the cadence degradation the retired ladder wrote, and never writes one', async () => {
+    // What the owner's instance carries: quotes.cadence_minutes = 60, source runtime.
+    await setRuntimeState(db, 'quotes.cadence_minutes', 60, 'BR-008-22 (retired ladder)');
+    invalidateDeploymentCache();
+    let effective = await getEffectiveConfig(db);
+    expect(effective.find((e) => e.key === 'quotes.cadence_minutes')?.source).toBe('runtime');
+
+    await run(await seedHeldAssets(63));
+
+    invalidateDeploymentCache();
+    effective = await getEffectiveConfig(db);
+    const cadence = effective.find((e) => e.key === 'quotes.cadence_minutes');
+    expect(cadence?.source).toBe('default');
+    expect(cadence?.value).toBe(30);
+    const rows = await pool.query(
+      `SELECT 1 FROM runtime_state WHERE key = 'quotes.cadence_minutes'`,
+    );
+    expect(rows.rowCount).toBe(0);
+  });
+
+  it('an operator-set cadence is left alone', async () => {
     await setConfigValue(db, {
       key: 'quotes.cadence_minutes',
       level: 'deployment',
@@ -120,32 +209,21 @@ describe('SPEC-008 budget.check handler — cadence degradation (integration)', 
       actor: { kind: 'operator' },
     });
     invalidateDeploymentCache();
-
-    const effective = await getEffectiveConfig(db);
-    const cadence = effective.find((e) => e.key === 'quotes.cadence_minutes');
+    await run(await seedHeldAssets(63));
+    invalidateDeploymentCache();
+    const cadence = (await getEffectiveConfig(db)).find((e) => e.key === 'quotes.cadence_minutes');
     expect(cadence?.value).toBe(45);
-    expect(cadence?.source).toBe('deployment'); // not 'runtime' — an operator's own choice
-    expect(cadence?.reason).toBeUndefined();
+    expect(cadence?.source).toBe('deployment');
   });
 
-  it('clears a stale degradation once usage falls back within the operator’s own cadence', async () => {
-    const heldIds = await seedHeldAssets(200);
-    const heldAssets = new FakeHeldAssetsPort(heldIds);
-    const calendar = new FakeTradingCalendar(marchWeekdays());
-    const catalog = new DrizzleAssetCatalogRepository(db);
-    const budgetCounter = new DrizzleQuoteBudgetCounter(db);
-    const deps = { database: db, calendar, catalog, budgetCounter, heldAssets };
-
-    await handleBudgetCheck({ ...deps, clock: new FakeClock('2026-03-16T14:00:00Z') });
-    invalidateDeploymentCache();
-    let effective = await getEffectiveConfig(db);
-    expect(effective.find((e) => e.key === 'quotes.cadence_minutes')?.source).toBe('runtime');
-
-    // The universe shrinks back to nothing.
-    heldAssets.set([]);
-    await handleBudgetCheck({ ...deps, clock: new FakeClock('2026-03-16T14:05:00Z') });
-    invalidateDeploymentCache();
-    effective = await getEffectiveConfig(db);
-    expect(effective.find((e) => e.key === 'quotes.cadence_minutes')?.source).toBe('default');
+  it('exposes the new quota keys with their defaults, and not the retired ones', async () => {
+    const effective = await getEffectiveConfig(db);
+    const valueOf = (key: string) => effective.find((e) => e.key === key)?.value;
+    expect(valueOf('quotes.request_quota')).toBe(1000);
+    expect(valueOf('quotes.quota_window_days')).toBe(30);
+    expect(valueOf('quotes.intraday_polls_per_asset')).toBe(3);
+    const keys = effective.map((e) => String(e.key));
+    expect(keys).not.toContain('quotes.monthly_quota');
+    expect(keys).not.toContain('quotes.degradation_ladder');
   });
 });

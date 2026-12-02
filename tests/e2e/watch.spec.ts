@@ -62,6 +62,16 @@ async function movePrice(code: string, price: string): Promise<void> {
         WHERE asset_id = (SELECT id FROM assets WHERE code = $1)`,
       [code, price],
     );
+    // SPEC-008 BR-008-24 (#271): a close dated the same day as the quote
+    // supersedes it, as valuation does — and `seedHoldings` writes one for
+    // today. The journey is about a *live* price crossing a bound, so the
+    // seeded close becomes the previous session's: the intraday quote is then
+    // the newer price, as it is mid-session.
+    await pool.query(
+      `UPDATE price_quotes SET date = CURRENT_DATE - 1
+        WHERE asset_id = (SELECT id FROM assets WHERE code = $1) AND source = 'e2e-seed'`,
+      [code],
+    );
   } finally {
     await pool.end();
   }

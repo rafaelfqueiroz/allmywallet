@@ -19,8 +19,8 @@ import { seedUser } from '../support/users';
  *
  * "Zero requests" is held two ways. `fetch` is spied, because every quote
  * provider is an HTTP adapter (`src/adapters/quotes/`) and a render that
- * reached one would call it. And `quote_budget_usage` — the counter SPEC-008
- * increments once per provider call (BR-008-19/20) and the budget alarm reads —
+ * reached one would call it. And `quote_budget_daily` — the counter SPEC-008
+ * increments once per request sent (BR-008-19/21) and the budget alarm reads —
  * is unchanged, as SPEC-018 AC-7 measures it for an evaluation pass.
  *
  * The clock is pinned to a Monday at 10:00 in São Paulo, so the session is open
@@ -47,7 +47,7 @@ describe('#212 — the Dashboard watch-state card (integration)', () => {
     const migrator = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migrator.query(
-        'TRUNCATE quote_budget_usage, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migrator.end();
@@ -94,7 +94,7 @@ describe('#212 — the Dashboard watch-state card (integration)', () => {
   }
 
   async function budgetRows(): Promise<unknown[]> {
-    const { rows } = await pool.query('SELECT * FROM quote_budget_usage ORDER BY 1');
+    const { rows } = await pool.query('SELECT * FROM quote_budget_daily ORDER BY 1');
     return rows;
   }
 

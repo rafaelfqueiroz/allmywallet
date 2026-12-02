@@ -183,13 +183,19 @@ export interface Concentration {
  *    delay is invisible at date resolution and this field exists precisely to
  *    make the delay visible. `null` when nothing in the scope is priced by a
  *    live quote, which is the ordinary case for a fixed-income-only portfolio.
- *  - `delayMinutes` is the resolved `quotes.cadence_minutes` — the tier, in
- *    the plain terms BR-008-04 asks for.
+ *  - `updateEveryMinutes` is how often an intraday-set asset's quote is
+ *    refreshed (SPEC-008 BR-008-22, `intradaySpacingMinutes`) — the tier, in
+ *    the plain terms BR-008-04 asks for; the provider's own ~30-minute delay is
+ *    `PROVIDER_DELAY_MINUTES`.
+ *  - `officialCloseAt` is set when the scope's newest official close is on a
+ *    later day than its newest intraday quote (BR-008-24): the scope is priced
+ *    at that close, not at the older quote `quotedAt` names.
  */
 export interface QuoteFreshness {
   readonly valuationAsOf: BusinessDate;
   readonly quotedAt: Date | null;
-  readonly delayMinutes: number;
+  readonly updateEveryMinutes: number;
+  readonly officialCloseAt: BusinessDate | null;
 }
 
 /** SPEC-015 — the assembled report. */

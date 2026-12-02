@@ -246,6 +246,13 @@
       "when": 1792672691130,
       "tag": "0034_ignored_row_reason",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1796222067194,
+      "tag": "0035_quote_budget_daily",
+      "breakpoints": true
     }
   ]
 }

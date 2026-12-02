@@ -1,3 +1,4 @@
+import { PROVIDER_DELAY_MINUTES } from '@/core/quotes/intraday-plan';
 import type { BusinessDate } from '@/core/shared/clock';
 import { OpportunityNotificationId } from '@/core/shared/ids';
 import type { AssetId, UserId } from '@/core/shared/ids';
@@ -126,7 +127,7 @@ export async function evaluateOpportunities(
   const ruleIds = rules.map((rule) => rule.id);
 
   const [quotesByAsset, lastSentByRule, assets, consent] = await Promise.all([
-    deps.quotes.latestFor(ruleAssetIds),
+    deps.quotes.latestFor(ruleAssetIds, options.dailyQuoteFloor),
     deps.notificationLog.lastSentAtByRule(ruleIds),
     deps.catalog.findByIds(ruleAssetIds),
     deps.consents.findByPurpose(userId, 'email_reminders'),
@@ -200,7 +201,7 @@ export async function evaluateOpportunities(
             state: result.state,
             matched: result.matched,
             threshold: result.threshold,
-            delayMinutes: options.cadenceMinutes,
+            delayMinutes: PROVIDER_DELAY_MINUTES,
           });
         }
       }

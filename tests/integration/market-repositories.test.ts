@@ -40,7 +40,7 @@ describe('SPEC-008 market data repositories (integration)', () => {
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -55,7 +55,7 @@ describe('SPEC-008 market data repositories (integration)', () => {
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -419,28 +419,42 @@ describe('SPEC-008 market data repositories (integration)', () => {
   });
 
   describe('DrizzleQuoteBudgetCounter', () => {
+    const day = (value: string) => BusinessDate.of(value);
+
     it('BR-008-19/20: tracks scheduled and on-demand usage independently, atomically', async () => {
       const counter = new DrizzleQuoteBudgetCounter(db);
-      expect(await counter.getUsage('2026-03')).toEqual({ scheduled: 0, ondemand: 0 });
+      expect(await counter.usageBetween(day('2026-03-16'), day('2026-03-16'))).toEqual({
+        scheduled: 0,
+        ondemand: 0,
+      });
 
       await Promise.all([
-        counter.increment('2026-03', 'scheduled'),
-        counter.increment('2026-03', 'scheduled'),
-        counter.increment('2026-03', 'ondemand'),
+        counter.increment(day('2026-03-16'), 'scheduled'),
+        counter.increment(day('2026-03-16'), 'scheduled'),
+        counter.increment(day('2026-03-16'), 'ondemand'),
       ]);
       // AR-19: the increment is a single atomic SQL statement (count = count +
       // 1), so concurrent increments landing at the same instant cannot lose
       // one to a read-then-write race — asserted here against real Postgres,
       // not a mock that could not exhibit the race in the first place.
-      expect(await counter.getUsage('2026-03')).toEqual({ scheduled: 2, ondemand: 1 });
+      expect(await counter.usageBetween(day('2026-03-16'), day('2026-03-16'))).toEqual({
+        scheduled: 2,
+        ondemand: 1,
+      });
     });
 
-    it('keeps different months independent', async () => {
+    it('BR-008-19/21: sums over an inclusive rolling window and leaves days outside it out', async () => {
       const counter = new DrizzleQuoteBudgetCounter(db);
-      await counter.increment('2026-02', 'scheduled');
-      await counter.increment('2026-03', 'scheduled');
-      expect(await counter.getUsage('2026-02')).toEqual({ scheduled: 1, ondemand: 0 });
-      expect(await counter.getUsage('2026-03')).toEqual({ scheduled: 1, ondemand: 0 });
+      await counter.increment(day('2026-02-14'), 'scheduled'); // before the window
+      await counter.increment(day('2026-02-15'), 'scheduled'); // first day of the window
+      await counter.increment(day('2026-03-01'), 'ondemand');
+      await counter.increment(day('2026-03-16'), 'scheduled'); // last day of the window
+      await counter.increment(day('2026-03-17'), 'scheduled'); // after it
+
+      expect(await counter.usageBetween(day('2026-02-15'), day('2026-03-16'))).toEqual({
+        scheduled: 2,
+        ondemand: 1,
+      });
     });
   });
 });

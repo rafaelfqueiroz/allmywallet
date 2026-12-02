@@ -1,3 +1,4 @@
+import type { BusinessDate } from '@/core/shared/clock';
 import type { AssetClass } from '@/core/quotes/ports';
 import type {
   AssetId,
@@ -209,7 +210,16 @@ export interface StoredQuote {
  * anyone to notice the constraint was being lifted.
  */
 export interface StoredQuoteReader {
-  latestFor(assetIds: readonly AssetId[]): Promise<ReadonlyMap<AssetId, StoredQuote>>;
+  /**
+   * `dailyQuoteFloor` is the previous trading day (`previousTradingDay`): the
+   * oldest official close that still counts as current. A listed asset with no
+   * intraday row is priced at its close only when that close is no older than
+   * this — an old one stays absent, which is what AC-16 needs.
+   */
+  latestFor(
+    assetIds: readonly AssetId[],
+    dailyQuoteFloor: BusinessDate,
+  ): Promise<ReadonlyMap<AssetId, StoredQuote>>;
 }
 
 /** One asset the user currently holds, and the class that decides BR-018-02 eligibility. */

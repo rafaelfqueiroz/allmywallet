@@ -1,3 +1,4 @@
+import { intradayFreshnessMinutes } from '@/core/quotes/intraday-plan';
 import { describe, expect, it } from 'vitest';
 import { AssetId } from '@/core/shared/ids';
 import { Money, Quantity, sumQuantity } from '@/core/shared/money';
@@ -233,6 +234,40 @@ describe('isPriceUsable — BR-017-21’s three inputs', () => {
     expect(isPriceUsable({ ...base, priceUnavailable: true, fetchedAt: new Date(NOW) })).toBe(
       false,
     );
+  });
+
+  /** SPEC-008 BR-008-24 (#271): an asset outside the intraday set is priced at its official close. */
+  it('accepts a holding priced at its official close, however old its quote row is', () => {
+    const staleRow = new Date('2026-08-10T17:00:00Z');
+    expect(isPriceUsable({ ...base, fetchedAt: staleRow })).toBe(false);
+    expect(isPriceUsable({ ...base, fetchedAt: staleRow, pricedAtOfficialClose: true })).toBe(true);
+    expect(isPriceUsable({ ...base, fetchedAt: null, pricedAtOfficialClose: true })).toBe(true);
+  });
+
+  it('still refuses a holding nothing could price, close tier or not', () => {
+    expect(
+      isPriceUsable({
+        ...base,
+        priceUnavailable: true,
+        fetchedAt: null,
+        pricedAtOfficialClose: true,
+      }),
+    ).toBe(false);
+  });
+
+  /** SPEC-008 BR-008-15 (#271): an intraday-set asset is refreshed every spacing minutes, not every cadence. */
+  it('judges an intraday-set quote by spacing + slack: 60-140 minutes old is usable, 146 is not', () => {
+    const cadenceMinutes = intradayFreshnessMinutes({
+      pollsPerAsset: 3,
+      sessionMinutes: 420,
+      cadenceFloorMinutes: 30,
+    });
+    expect(cadenceMinutes).toBe(145);
+    const ago = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000);
+    for (const minutes of [60, 100, 140, 145]) {
+      expect(isPriceUsable({ ...base, cadenceMinutes, fetchedAt: ago(minutes) })).toBe(true);
+    }
+    expect(isPriceUsable({ ...base, cadenceMinutes, fetchedAt: ago(146) })).toBe(false);
   });
 
   it('accepts a quote inside the cadence during an open session', () => {

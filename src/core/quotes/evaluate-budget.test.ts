@@ -1,50 +1,68 @@
 import { describe, expect, it } from 'vitest';
 import { evaluateBudget } from './evaluate-budget';
 
-/** SPEC-008 BR-008-21/22 — ties budget.ts + cadence.ts into one operator-facing decision. */
+/** SPEC-008 BR-008-21/22 — the operator-facing decision over the rolling window. */
 describe('evaluateBudget', () => {
   const baseInput = {
-    monthlyQuota: 15_000,
-    ondemandReservePct: 10,
+    requestQuota: 1_000,
     budgetAlertPct: 70,
-    ladder: [30, 60, 120],
-    sessionMinutes: 420,
-    tradingDaysInMonth: 21,
-    dayOfMonth: 10,
-    daysInMonth: 30,
+    tradingDaysElapsed: 21,
+    tradingDaysInWindow: 21,
+    intradaySetSize: 13,
+    pollingSetSize: 13,
+    providerUsed: null,
   };
 
-  it('reports no alert and the fastest cadence when consumption and universe are both low', () => {
-    const result = evaluateBudget({
-      ...baseInput,
-      usage: { scheduled: 1_000, ondemand: 100 },
-      distinctHeldAssetCount: 20,
-    });
+  it('reports no alert and no shortfall when consumption is low and the set fits', () => {
+    const result = evaluateBudget({ ...baseInput, usage: { scheduled: 100, ondemand: 10 } });
     expect(result.alertCrossed).toBe(false);
-    expect(result.recommendedCadenceMinutes).toBe(30);
-    // Hand-computed: (1000+100)/15000*100 = 7.333...%
-    expect(result.consumptionPct).toBeCloseTo((1_100 / 15_000) * 100, 10);
+    expect(result.intradaySetShort).toBe(false);
+    // Hand-computed: 110 / 1000 = 11%.
+    expect(result.consumptionPct).toBeCloseTo(11, 10);
   });
 
-  it('crosses the alert threshold and recommends a degraded cadence together', () => {
-    const result = evaluateBudget({
-      ...baseInput,
-      usage: { scheduled: 10_500, ondemand: 0 }, // 70% of 15000
-      distinctHeldAssetCount: 200, // outgrows even the slowest rung
-    });
+  it('BR-008-21: crosses the alert threshold at 70% of the window quota', () => {
+    const result = evaluateBudget({ ...baseInput, usage: { scheduled: 650, ondemand: 50 } });
     expect(result.alertCrossed).toBe(true);
-    expect(result.recommendedCadenceMinutes).toBe(120);
   });
 
-  it('projects month-end usage independently of the cadence recommendation', () => {
+  it('BR-008-22: flags the intraday set being smaller than the polling set', () => {
     const result = evaluateBudget({
       ...baseInput,
-      usage: { scheduled: 4_000, ondemand: 1_000 },
-      distinctHeldAssetCount: 20,
-      dayOfMonth: 10,
-      daysInMonth: 30,
+      usage: { scheduled: 0, ondemand: 0 },
+      intradaySetSize: 13,
+      pollingSetSize: 63,
     });
-    // Hand-computed: 5000/10*30 = 15000
-    expect(result.projectedMonthEndUsage).toBe(15_000);
+    expect(result.intradaySetShort).toBe(true);
+  });
+
+  it('projects the window from the elapsed run rate', () => {
+    const result = evaluateBudget({
+      ...baseInput,
+      usage: { scheduled: 400, ondemand: 20 },
+      tradingDaysElapsed: 10,
+    });
+    // Hand-computed: 420 / 10 * 21 = 882.
+    expect(result.projectedWindowUsage).toBe(882);
+  });
+
+  it('BR-008-19/21: the provider’s own count wins where it is higher than ours', () => {
+    // We counted 110; brapi says 1000 - 0 = 1000 used (it counted refused calls we never saw).
+    const result = evaluateBudget({
+      ...baseInput,
+      usage: { scheduled: 100, ondemand: 10 },
+      providerUsed: 1_000,
+    });
+    expect(result.consumptionPct).toBe(100);
+    expect(result.alertCrossed).toBe(true);
+  });
+
+  it('our own count wins where the provider reports less', () => {
+    const result = evaluateBudget({
+      ...baseInput,
+      usage: { scheduled: 600, ondemand: 100 },
+      providerUsed: 200,
+    });
+    expect(result.consumptionPct).toBe(70);
   });
 });

@@ -46,6 +46,7 @@ describe('shared table declaration', () => {
       'latest_quotes',
       'price_quote_gaps',
       'price_quotes',
+      'quote_budget_daily',
       'quote_budget_usage',
       'runtime_state',
       'worker_heartbeats',

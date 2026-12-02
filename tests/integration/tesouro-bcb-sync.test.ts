@@ -14,6 +14,7 @@ import { TesouroErrorCode, parseTesouroCsv } from '@/adapters/quotes/tesouro';
 import { DrizzleAssetResolver } from '@/adapters/db/ingestion-resolvers';
 import { handleBcbSync } from '@/worker/handlers/bcb';
 import { BcbSgsErrorCode } from '@/adapters/quotes/bcb-sgs';
+import { resetQuoteRuntimeState } from '../support/reset';
 import { applyMigrations, startTestDatabase, type TestDatabase } from '../support/postgres';
 
 /**
@@ -40,6 +41,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
   }, 180_000);
 
   afterAll(async () => {
+    await resetQuoteRuntimeState(database.migrationUrl);
     // TS-34, the half this file was missing. `index_series`, `price_quotes`,
     // `latest_quotes`, `assets` and `quote_budget_usage` are global rows with
     // no tenant to scope them — truncating only in `beforeEach` protects this
@@ -50,7 +52,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -60,10 +62,11 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
   });
 
   beforeEach(async () => {
+    await resetQuoteRuntimeState(database.migrationUrl);
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -360,6 +363,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
     const provider = recordingProvider(seen);
 
     await handleBcbSync({
+      database: db,
       clock: clockOn('2026-03-16'),
       indexSeriesRepository,
       provider,
@@ -372,6 +376,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
 
     seen.length = 0;
     await handleBcbSync({
+      database: db,
       clock: clockOn('2026-03-17'),
       indexSeriesRepository,
       provider,
@@ -395,6 +400,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
     const seen: SeenRequest[] = [];
 
     await handleBcbSync({
+      database: db,
       clock: clockOn('2026-09-28'),
       indexSeriesRepository,
       provider: recordingProvider(seen),
@@ -428,6 +434,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
     // failure dead-letters into an alert — but only once the cycle is done.
     await expect(
       handleBcbSync({
+        database: db,
         clock: clockOn('2026-09-28'),
         indexSeriesRepository,
         provider: recordingProvider(seen, rejectSecondCdiWindow),
@@ -448,6 +455,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
 
     seen.length = 0;
     await handleBcbSync({
+      database: db,
       clock: clockOn('2026-09-28'),
       indexSeriesRepository,
       provider: recordingProvider(seen),
@@ -471,6 +479,7 @@ describe('SPEC-008 tesouro.sync / bcb.sync handlers (integration)', () => {
         : null;
 
     await handleBcbSync({
+      database: db,
       clock: clockOn('2026-09-28'),
       indexSeriesRepository,
       provider: recordingProvider(seen, firstCdiWindowEmpty),

@@ -39,7 +39,7 @@ describe('#151 backfill-gaps (integration)', () => {
 
   async function cleanup(): Promise<void> {
     await migratorPool.query(
-      'TRUNCATE quote_budget_usage, price_quote_gaps, price_quotes, latest_quotes RESTART IDENTITY CASCADE',
+      'TRUNCATE quote_budget_usage, quote_budget_daily, price_quote_gaps, price_quotes, latest_quotes RESTART IDENTITY CASCADE',
     );
     await resetLedger(testDb.migrationUrl);
   }
