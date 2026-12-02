@@ -55,7 +55,7 @@ describe('SPEC-008 quotes.poll / quotes.close-capture handlers (integration)', (
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -68,7 +68,7 @@ describe('SPEC-008 quotes.poll / quotes.close-capture handlers (integration)', (
     const migratorPool = new Pool({ connectionString: database.migrationUrl, max: 1 });
     try {
       await migratorPool.query(
-        'TRUNCATE quote_budget_usage, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
+        'TRUNCATE quote_budget_usage, quote_budget_daily, index_series, price_quote_gaps, price_quotes, latest_quotes, assets RESTART IDENTITY CASCADE',
       );
     } finally {
       await migratorPool.end();
@@ -372,7 +372,14 @@ describe('SPEC-008 quotes.poll / quotes.close-capture handlers (integration)', (
     await handleQuotesPoll(deps); // simulated pg-boss retry, same instant
 
     expect(provider.callCount).toBe(1);
-    expect((await budgetCounter.getUsage('2026-03')).scheduled).toBe(1);
+    expect(
+      (
+        await budgetCounter.usageBetween(
+          BusinessDate.of('2026-03-16'),
+          BusinessDate.of('2026-03-16'),
+        )
+      ).scheduled,
+    ).toBe(1);
 
     /*
      * AR-19 for SPEC-008 is about the *provider*: the retry makes no second

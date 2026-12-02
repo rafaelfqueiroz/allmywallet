@@ -41,7 +41,12 @@ function buildPorts(overrides?: Partial<QuoteReadThroughPorts>): QuoteReadThroug
   };
 }
 
-const options = { cadenceMinutes: 30, monthlyQuota: 15_000, ondemandReservePct: 10 };
+const options = {
+  cadenceMinutes: 30,
+  requestQuota: 1_000,
+  quotaWindowDays: 30,
+  ondemandReservePct: 10,
+};
 
 describe('refreshPortfolioQuotes (BR-008-28)', () => {
   it('outside session hours, makes no provider call and explains why', async () => {

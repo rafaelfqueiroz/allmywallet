@@ -54,8 +54,11 @@ describe('registry', () => {
     // `quotes.cotahist_timeout_ms` (SPEC-008 BR-008-09/30, when the official
     // close is read from B3's COTAHIST and how).
     // Plus #206's `ui.hide_values` (SPEC-022 BR-022-25, value masking as an
-    // account preference the server applies).
-    expect(CONFIG_KEYS).toHaveLength(42);
+    // account preference the server applies); and #271's replacement of
+    // `quotes.monthly_quota` and `quotes.degradation_ladder` by
+    // `quotes.request_quota`, `quotes.quota_window_days` and
+    // `quotes.intraday_polls_per_asset` (SPEC-008 BR-008-19/22, a net +1).
+    expect(CONFIG_KEYS).toHaveLength(43);
   });
 
   it('every entry’s own key field matches the object key it is stored under (guards against copy/paste typos)', () => {
@@ -83,6 +86,19 @@ describe('registry', () => {
 
   it('uses the SPEC-005 BR-005-20c 45-calendar-day default for asset conversions', () => {
     expect(REGISTRY['import.asset_conversion_window_days'].default).toBe(45);
+  });
+
+  it('SPEC-008 BR-008-19/22: the rolling-quota keys are bounded and their retired predecessors are gone', () => {
+    expect(isConfigKey('quotes.monthly_quota')).toBe(false);
+    expect(isConfigKey('quotes.degradation_ladder')).toBe(false);
+    expect(REGISTRY['quotes.request_quota'].default).toBe(1000);
+    expect(REGISTRY['quotes.request_quota'].schema.safeParse(0).success).toBe(false);
+    expect(REGISTRY['quotes.quota_window_days'].default).toBe(30);
+    expect(REGISTRY['quotes.quota_window_days'].schema.safeParse(32).success).toBe(false);
+    expect(REGISTRY['quotes.quota_window_days'].schema.safeParse(1).success).toBe(true);
+    expect(REGISTRY['quotes.intraday_polls_per_asset'].default).toBe(3);
+    expect(REGISTRY['quotes.intraday_polls_per_asset'].schema.safeParse(29).success).toBe(false);
+    expect(REGISTRY['quotes.intraday_polls_per_asset'].schema.safeParse(0).success).toBe(false);
   });
 
   it('quotes.cadence_minutes rejects 0 — DL-002-01: never silently "poll continuously"', () => {
@@ -186,12 +202,12 @@ describe('registry', () => {
   // coincidence — `true`, `false`, `30` or `10` appear all over the codebase
   // for unrelated reasons and would make this test pure noise.
   it('static: distinctive default values appear only in registry.ts', () => {
-    // quotes.monthly_quota (15000) and quotes.provider ('brapi_free') are
+    // quotes.provider ('brapi_free') are
     // distinctive enough that a match elsewhere is meaningful. Small ints
     // (10, 12, 20, 30, 70, 100) and booleans are excluded deliberately —
     // they occur throughout the codebase for unrelated reasons and would
     // make this check pure noise rather than a real signal.
-    for (const needle of ['15000', 'brapi_free']) {
+    for (const needle of ['brapi_free']) {
       const matches = grepSrcExcludingRegistry(needle);
       expect(
         matches,

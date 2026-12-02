@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { AssetId, UserId } from '@/core/shared/ids';
 import { Money } from '@/core/shared/money';
-import { ok } from '@/core/shared/result';
+import { err, ok } from '@/core/shared/result';
+import { domainError } from '@/core/shared/domain-error';
 import { FakeClock } from '@/core/shared/clock';
 import { getQuote, type QuoteReadThroughPorts } from './read-through';
 import { QuotesErrorCode } from './errors';
@@ -11,9 +12,10 @@ import {
   FakeQuoteProvider,
   FakeQuoteRateLimiter,
   FakeQuoteRepository,
+  FakeQuoteRuntimeState,
   FakeTradingCalendar,
 } from './test-support';
-import type { Asset } from './ports';
+import { QuoteProviderErrorCode, type Asset } from './ports';
 
 const PETR4: Asset = {
   id: AssetId.generate(),
@@ -41,7 +43,8 @@ function buildPorts(overrides?: Partial<QuoteReadThroughPorts>): QuoteReadThroug
 
 const baseOptions = {
   cadenceMinutes: 30,
-  monthlyQuota: 15_000,
+  requestQuota: 1_000,
+  quotaWindowDays: 30,
   ondemandReservePct: 10,
   onDemand: true,
 };
@@ -207,7 +210,7 @@ describe('getQuote (BR-008-13/15/16/17/18/24)', () => {
       source: 'brapi_free',
     });
     const budgetCounter = new FakeBudgetCounter();
-    budgetCounter.seed('2026-03', { scheduled: 0, ondemand: 1_500 }); // reserve exactly exhausted (10% of 15000)
+    budgetCounter.seed('2026-03-10', { scheduled: 0, ondemand: 100 }); // reserve exactly exhausted (10% of 1000), inside the window
     const ports = buildPorts({ provider, repository, budgetCounter });
 
     const result = await getQuote(ports, 'PETR4', { ...baseOptions, userId: UserId.generate() });
@@ -238,5 +241,91 @@ describe('getQuote (BR-008-13/15/16/17/18/24)', () => {
       expect(result.value.delayTierMinutes).toBe(30);
       expect(result.value.source).toBe('brapi_free');
     }
+  });
+  describe('SPEC-008 BR-008-20/21/27 — rolling window, counted requests, refusal hold', () => {
+    const quote = () =>
+      ok({
+        ticker: 'PETR4',
+        price: Money.fromString('50.00'),
+        quotedAt: new Date(),
+        source: 'brapi_free',
+      });
+
+    it('BR-008-21: an on-demand request is counted for today, whether accepted or refused', async () => {
+      const provider = new FakeQuoteProvider();
+      provider.set('PETR4', quote);
+      const budgetCounter = new FakeBudgetCounter();
+      await getQuote(buildPorts({ provider, budgetCounter }), 'PETR4', {
+        ...baseOptions,
+        userId: UserId.generate(),
+      });
+      expect(budgetCounter.incrementCalls).toHaveLength(1);
+      expect(budgetCounter.incrementCalls[0]?.kind).toBe('ondemand');
+
+      const refusing = new FakeQuoteProvider();
+      refusing.set('PETR4', () => err(domainError(QuoteProviderErrorCode.QUOTA_REFUSED, {})));
+      const counter2 = new FakeBudgetCounter();
+      await getQuote(buildPorts({ provider: refusing, budgetCounter: counter2 }), 'PETR4', {
+        ...baseOptions,
+        userId: UserId.generate(),
+      });
+      expect(counter2.incrementCalls).toHaveLength(1);
+    });
+
+    it('BR-008-20: the reserve is measured over the rolling window, not the calendar month', async () => {
+      const provider = new FakeQuoteProvider();
+      provider.set('PETR4', quote);
+      const repository = new FakeQuoteRepository();
+      const budgetCounter = new FakeBudgetCounter();
+      // 100 on-demand requests, but 31 days ago: outside a 30-day window ending 2026-03-16.
+      budgetCounter.seed('2026-02-14', { scheduled: 0, ondemand: 100 });
+      const result = await getQuote(buildPorts({ provider, repository, budgetCounter }), 'PETR4', {
+        ...baseOptions,
+        userId: UserId.generate(),
+      });
+      expect(result.ok).toBe(true);
+      expect(provider.callCount).toBe(1);
+      // ...and the same 100, 29 days ago, is inside it.
+      const inside = new FakeBudgetCounter();
+      inside.seed('2026-02-16', { scheduled: 0, ondemand: 100 });
+      const provider2 = new FakeQuoteProvider();
+      provider2.set('PETR4', quote);
+      await getQuote(buildPorts({ provider: provider2, budgetCounter: inside }), 'PETR4', {
+        ...baseOptions,
+        userId: UserId.generate(),
+      });
+      expect(provider2.callCount).toBe(0);
+    });
+
+    it('BR-008-27: a refusal sets the hold, and a held lookup sends no request', async () => {
+      const provider = new FakeQuoteProvider();
+      provider.set('PETR4', () =>
+        err(
+          domainError(QuoteProviderErrorCode.QUOTA_REFUSED, {
+            retryAfterSeconds: 34078,
+            quotaRemaining: 0,
+          }),
+        ),
+      );
+      const runtimeState = new FakeQuoteRuntimeState();
+      const repository = new FakeQuoteRepository();
+      await repository.upsertLatestQuote({
+        assetId: PETR4.id,
+        price: Money.fromString('9.99'),
+        quotedAt: new Date('2026-03-16T13:00:00Z'),
+        fetchedAt: new Date('2026-03-16T13:00:00Z'),
+        source: 'brapi_free',
+      });
+      const ports = buildPorts({ provider, repository, runtimeState });
+
+      const first = await getQuote(ports, 'PETR4', { ...baseOptions, userId: UserId.generate() });
+      expect(first.ok && first.value.isStale).toBe(true);
+      expect(provider.callCount).toBe(1);
+      expect(runtimeState.holdUntil).not.toBeNull();
+      expect(runtimeState.quota).toMatchObject({ remaining: 0 });
+
+      await getQuote(ports, 'PETR4', { ...baseOptions, userId: UserId.generate() });
+      expect(provider.callCount).toBe(1); // held: no second request
+    });
   });
 });

@@ -212,9 +212,8 @@ describe('SPEC-018 — evaluateOpportunities (integration)', () => {
     const delivered: OpportunityAlert[] = [];
     /*
      * "The request count is unchanged" measured against the thing that
-     * actually counts requests: `quote_budget_usage`, which SPEC-008
-     * increments once per successful provider call (BR-008-19/20,
-     * `pollHeldAsset`). A fake provider handed to nobody would report zero
+     * actually counts requests: `quote_budget_daily`, which SPEC-008
+     * increments once per request sent (BR-008-19/21, `pollHeldAsset`). A fake provider handed to nobody would report zero
      * calls however this code behaved — it is not wired into
      * `OpportunityDependencies` and cannot be, since there is no port there
      * to hold it (`dependencies.ts`). This counter is real, shared, and is
@@ -222,8 +221,8 @@ describe('SPEC-018 — evaluateOpportunities (integration)', () => {
      * some way to fetch a quote from an evaluation would move it.
      */
     const budget = new DrizzleQuoteBudgetCounter(db);
-    const yearMonth = clock.today().slice(0, 7);
-    const before = await budget.getUsage(yearMonth);
+    const today = clock.today();
+    const before = await budget.usageBetween(today, today);
 
     await withTenant(
       userId,
@@ -241,7 +240,7 @@ describe('SPEC-018 — evaluateOpportunities (integration)', () => {
     // A full cycle: the rule was created, a quote read, a state evaluated and
     // persisted, and an alert claimed — with no provider request behind any
     // of it.
-    const after = await budget.getUsage(yearMonth);
+    const after = await budget.usageBetween(today, today);
     expect(after).toEqual(before);
     expect(delivered).toHaveLength(0); // first observation, baseline only
   });

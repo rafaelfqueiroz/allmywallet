@@ -1,4 +1,5 @@
 import type { BusinessDate } from '@/core/shared/clock';
+import { Money } from '@/core/shared/money';
 import { AssetId } from '@/core/shared/ids';
 import type { UserId } from '@/core/shared/ids';
 import { err, ok, type Result } from '@/core/shared/result';
@@ -23,6 +24,8 @@ import type {
   OfficialClose,
   OfficialClosesFile,
   OfficialCloseSource,
+  PollingPriorityInput,
+  PollingPriorityPort,
   PriceQuote,
   QuoteProvider,
   QuoteProviderResult,
@@ -444,5 +447,29 @@ export class FakeTesouroPriceProvider implements TesouroPriceProvider {
 
   async fetchDailyPrices(): Promise<Result<readonly TesouroPricePoint[], DomainError>> {
     return ok(this.points);
+  }
+}
+
+/**
+ * TS-02 (#271) — `PollingPriorityPort` with the facts handed in per asset code.
+ * Anything not described is unwatched and unpriced, which ranks by code.
+ */
+export class FakePollingPriority implements PollingPriorityPort {
+  private readonly facts = new Map<string, { watched?: boolean; marketValue?: string }>();
+
+  set(code: string, facts: { watched?: boolean; marketValue?: string }): void {
+    this.facts.set(code, facts);
+  }
+
+  async describe(assets: readonly Asset[]): Promise<readonly PollingPriorityInput[]> {
+    return assets.map((asset) => {
+      const fact = this.facts.get(asset.code);
+      return {
+        assetId: asset.id,
+        code: asset.code,
+        watched: fact?.watched ?? false,
+        marketValue: fact?.marketValue === undefined ? null : Money.fromString(fact.marketValue),
+      };
+    });
   }
 }
