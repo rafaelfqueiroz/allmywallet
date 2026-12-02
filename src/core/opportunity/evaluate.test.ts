@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { BusinessDate } from '@/core/shared/clock';
 import { evaluateRule } from '@/core/opportunity/evaluate';
+import { intradayFreshnessMinutes } from '@/core/quotes/intraday-plan';
 import { aBound, aQuote, aRule, money } from '@/core/opportunity/test-support';
 
 /**
@@ -18,6 +19,35 @@ const TIMING = {
   // the oldest close that still counts as current (BR-018-16, daily tier).
   dailyQuoteFloor: BusinessDate.of('2026-03-13'),
 };
+
+describe('SPEC-008 BR-008-15 (#271) — an intraday-set quote is judged against its spacing, not the floor', () => {
+  // quote cadence floor 30, k=3 over a 420-minute session: spacing 140, plus 5 of cron slack.
+  const FRESHNESS = intradayFreshnessMinutes({
+    pollsPerAsset: 3,
+    sessionMinutes: 420,
+    cadenceFloorMinutes: 30,
+  });
+  const timing = { ...TIMING, cadenceMinutes: FRESHNESS };
+  const rule = aRule({ lower: aBound('30', 'buy'), upper: aBound('40', 'sell') });
+  const fetchedMinutesAgo = (minutes: number) =>
+    aQuote({
+      price: money('35'),
+      fetchedAt: new Date(timing.now.getTime() - minutes * 60_000),
+    });
+
+  it('a quote 60 to 140 minutes old is still fresh in-session', () => {
+    for (const minutes of [60, 100, 140, FRESHNESS]) {
+      expect(evaluateRule(rule, fetchedMinutesAgo(minutes), timing).state).not.toBe('unknown');
+    }
+  });
+
+  it('one minute past spacing + slack it is stale', () => {
+    expect(FRESHNESS).toBe(145);
+    expect(evaluateRule(rule, fetchedMinutesAgo(FRESHNESS + 1), timing)).toEqual({
+      state: 'unknown',
+    });
+  });
+});
 
 describe('BR-018-16 — no usable quote reads unknown', () => {
   it('is unknown when no quote has ever been stored', () => {

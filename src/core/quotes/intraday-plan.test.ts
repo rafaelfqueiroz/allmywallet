@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { AssetId } from '@/core/shared/ids';
-import { planIntraday, type IntradayPlanInput } from './intraday-plan';
+import {
+  intradayFreshnessMinutes,
+  intradaySpacingMinutes,
+  planIntraday,
+  type IntradayPlanInput,
+} from './intraday-plan';
 
 /** SPEC-008 BR-008-19/20/22 — hand-computed against the free plan. */
 function ids(n: number): readonly AssetId[] {
@@ -132,5 +137,23 @@ describe('planIntraday', () => {
     // 13500 / 21 = 642; 641 / 7 = 91 assets.
     expect(plan.dailyAllowance).toBe(642);
     expect(plan.intradaySetSize).toBe(91);
+  });
+});
+
+describe('intraday spacing and freshness (BR-008-15/22) — one derivation', () => {
+  const timing = { pollsPerAsset: 3, sessionMinutes: 420, cadenceFloorMinutes: 30 };
+
+  it('freshness is the spacing plus the 5-minute cron', () => {
+    expect(intradaySpacingMinutes(timing)).toBe(140);
+    expect(intradayFreshnessMinutes(timing)).toBe(145);
+  });
+
+  it('the plan polls by exactly the spacing the freshness helper judges by', () => {
+    const plan = planIntraday(input());
+    expect(plan.spacingMinutes).toBe(intradaySpacingMinutes(timing));
+  });
+
+  it('the floor wins here too', () => {
+    expect(intradayFreshnessMinutes({ ...timing, pollsPerAsset: 28 })).toBe(35);
   });
 });

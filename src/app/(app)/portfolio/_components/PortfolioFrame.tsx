@@ -1,3 +1,4 @@
+import { PROVIDER_DELAY_MINUTES } from '@/core/quotes/intraday-plan';
 import type { ReactNode } from 'react';
 import { getTranslations } from 'next-intl/server';
 import type { BusinessDate } from '@/core/shared/clock';
@@ -32,7 +33,9 @@ import { Text } from '@/components/ui/text';
 export interface Freshness {
   readonly valuationAsOf: BusinessDate;
   readonly quotedAt: Date | null;
-  readonly delayMinutes: number;
+  readonly updateEveryMinutes: number;
+  /** SPEC-008 BR-008-24 — set when the scope is priced at an official close newer than its newest intraday quote. */
+  readonly officialCloseAt: BusinessDate | null;
   readonly lastImportAt: BusinessDate | null;
 }
 
@@ -87,12 +90,17 @@ async function FreshnessLine({ freshness }: { readonly freshness: Freshness }) {
         {t('freshness.valuation', { date: formatBusinessDate(freshness.valuationAsOf) })}
       </Text>
       <Text tone="muted" size="xs">
-        {freshness.quotedAt === null
-          ? t('freshness.noQuote')
-          : t('freshness.quotedAt', { timestamp: formatDateTime(freshness.quotedAt) })}
+        {freshness.officialCloseAt !== null
+          ? t('freshness.officialClose', { date: formatBusinessDate(freshness.officialCloseAt) })
+          : freshness.quotedAt === null
+            ? t('freshness.noQuote')
+            : t('freshness.quotedAt', { timestamp: formatDateTime(freshness.quotedAt) })}
       </Text>
       <Text tone="muted" size="xs">
-        {t('freshness.delay', { minutes: freshness.delayMinutes })}
+        {t('freshness.delay', {
+          minutes: freshness.updateEveryMinutes,
+          providerDelay: PROVIDER_DELAY_MINUTES,
+        })}
       </Text>
       <Text tone="muted" size="xs">
         {freshness.lastImportAt === null

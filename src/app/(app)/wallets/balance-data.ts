@@ -1,6 +1,7 @@
 import { desc, inArray } from 'drizzle-orm';
 import { B3TradingCalendar } from '@/adapters/calendar/b3-calendar';
 import { resolveConfig } from '@/config/resolve';
+import { resolveIntradayTiming } from '@/adapters/quotes/intraday-freshness';
 import { BusinessDate, SystemClock } from '@/core/shared/clock';
 import { officialCloseIsShown } from '@/core/quotes/price-tier';
 import { previousTradingDay } from '@/core/quotes/staleness';
@@ -68,16 +69,16 @@ export async function loadWalletBalances(userId: UserId): Promise<WalletBalances
     async (tx) => {
       const port = new DrizzleReportDataPort(tx, userId);
 
-      const [earliest, tolerance, cadence] = await Promise.all([
+      const [earliest, tolerance, timing] = await Promise.all([
         port.earliestSnapshotDate(),
         // BR-017-15 / AC-9: the tolerance is the user's own, resolved per
         // request so a change takes effect with no deploy. A user-level key, so
         // it reads `config_overrides` and must be inside `withTenant` — outside
         // it the RLS policy's uuid cast raises 22P02 rather than failing closed.
         resolveConfig('wallets.drift_tolerance_pp', { db: tx, userId }),
-        // SPEC-008: the cadence a quote is measured stale against, read through
-        // the resolver so a runtime degradation (BR-008-22) is honoured here too.
-        resolveConfig('quotes.cadence_minutes', { db: tx, userId }),
+        // SPEC-008 BR-008-15 (#271): what an intraday quote is measured stale
+        // against — the intraday spacing plus the cron's lateness, not the floor.
+        resolveIntradayTiming(tx, userId),
       ]);
 
       /*
@@ -131,7 +132,7 @@ export async function loadWalletBalances(userId: UserId): Promise<WalletBalances
           fetchedAt: freshness.get(holding.assetId)?.fetchedAt ?? null,
           pricedAtOfficialClose: freshness.get(holding.assetId)?.pricedAtOfficialClose ?? false,
           sessionOpen,
-          cadenceMinutes: cadence.value,
+          cadenceMinutes: timing.freshnessMinutes,
           now,
         }),
       }));

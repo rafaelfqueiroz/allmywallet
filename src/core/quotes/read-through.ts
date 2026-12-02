@@ -11,6 +11,7 @@ import {
   quotaReportFromError,
   retryAfterSecondsFromError,
 } from './quota-state';
+import { PROVIDER_DELAY_MINUTES } from './intraday-plan';
 import { addDays, nextSessionOpen } from './trading-days';
 import { QuoteProviderErrorCode } from './ports';
 import type {
@@ -55,7 +56,7 @@ export interface QuoteView {
   readonly quotedAt: Date;
   readonly fetchedAt: Date;
   readonly source: string;
-  /** BR-008-04: the delay tier, in plain terms a UI can render — "quotes.cadence_minutes" as resolved for this call. */
+  /** BR-008-04: the provider's own delay tier (~30 minutes), in plain terms a UI can render. */
   readonly delayTierMinutes: number;
   readonly sessionOpen: boolean;
   /** BR-008-24: never shown as current when it is not. */
@@ -63,7 +64,10 @@ export interface QuoteView {
 }
 
 export interface GetQuoteOptions {
-  /** The effective `quotes.cadence_minutes` (may be runtime-degraded, BR-008-22) — read by the caller, since core/ cannot read config. */
+  /**
+   * The intraday freshness threshold (`resolveIntradayTiming(...).freshnessMinutes`,
+   * derived in `intraday-plan.ts`) — read by the caller, since core/ cannot read config.
+   */
   readonly cadenceMinutes: number;
   /** `quotes.request_quota` / `quotes.quota_window_days` — the rolling window the reserve is measured over (BR-008-19/20). */
   readonly requestQuota: number;
@@ -219,7 +223,7 @@ export async function getQuote(
     quotedAt: stored.quotedAt,
     fetchedAt: stored.fetchedAt,
     source: stored.source,
-    delayTierMinutes: options.cadenceMinutes,
+    delayTierMinutes: PROVIDER_DELAY_MINUTES,
     sessionOpen,
     isStale,
   });

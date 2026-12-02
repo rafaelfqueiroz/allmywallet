@@ -1,3 +1,4 @@
+import type { BusinessDate } from '@/core/shared/clock';
 import type { ReportQueryResult } from '@/core/reporting/base-query';
 import { assetRows, sliceBreakdown } from '@/core/reporting/composition/breakdown';
 import { flagConcentration } from '@/core/reporting/composition/concentration';
@@ -28,8 +29,10 @@ export interface CompositionInput {
   readonly thresholdPct: number;
   /** SPEC-008 BR-008-04 — the freshest quote instant behind these figures. */
   readonly quotedAt: Date | null;
-  /** SPEC-008 BR-008-04 — the resolved `quotes.cadence_minutes`. */
-  readonly delayMinutes: number;
+  /** SPEC-008 BR-008-04 — how often an intraday-set quote is refreshed. */
+  readonly updateEveryMinutes: number;
+  /** SPEC-008 BR-008-24 — see `QuoteFreshness.officialCloseAt`. */
+  readonly officialCloseAt?: BusinessDate | null;
 }
 
 export function buildCompositionReport(input: CompositionInput): CompositionReport {
@@ -61,7 +64,8 @@ export function buildCompositionReport(input: CompositionInput): CompositionRepo
     quotes: {
       valuationAsOf: query.asOf,
       quotedAt: input.quotedAt,
-      delayMinutes: input.delayMinutes,
+      updateEveryMinutes: input.updateEveryMinutes,
+      officialCloseAt: input.officialCloseAt ?? null,
     },
   };
 }

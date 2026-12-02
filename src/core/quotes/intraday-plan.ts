@@ -53,6 +53,50 @@ export interface IntradayPlan {
   canSpend(usedToday: number): boolean;
 }
 
+/**
+ * `quotes.poll`'s cron fires every five minutes (`worker/registrations.ts`); an
+ * asset due at its spacing is therefore polled up to this much late.
+ */
+export const POLL_CRON_INTERVAL_MINUTES = 5;
+
+/**
+ * SPEC-008 BR-008-01/DL-008-01: the free tier's own quote delay, about 30
+ * minutes — a statement of the provider's tier, not a tunable. Stated beside
+ * the update interval wherever the product discloses that it is not real-time.
+ */
+export const PROVIDER_DELAY_MINUTES = 30;
+
+export interface IntradayTimingInput {
+  /** `quotes.intraday_polls_per_asset`. */
+  readonly pollsPerAsset: number;
+  readonly sessionMinutes: number;
+  /** `quotes.cadence_minutes`. */
+  readonly cadenceFloorMinutes: number;
+}
+
+/**
+ * BR-008-02/22: minutes between two polls of one intraday-set asset — the
+ * session spread over k polls, never below the cadence floor. The one place
+ * this is derived: `planIntraday` polls by it and every freshness check below
+ * judges by it, so the two cannot drift apart.
+ */
+export function intradaySpacingMinutes(input: IntradayTimingInput): number {
+  return Math.max(
+    input.cadenceFloorMinutes,
+    Math.floor(input.sessionMinutes / Math.max(1, input.pollsPerAsset)),
+  );
+}
+
+/**
+ * SPEC-008 BR-008-15/24 (#271): how old an intraday quote of an asset in the
+ * intraday set may be, in-session, and still be fresh — its spacing plus the
+ * cron's own lateness. Judging against `quotes.cadence_minutes` (the floor)
+ * would call such an asset stale for most of the day.
+ */
+export function intradayFreshnessMinutes(input: IntradayTimingInput): number {
+  return intradaySpacingMinutes(input) + POLL_CRON_INTERVAL_MINUTES;
+}
+
 export function planIntraday(input: IntradayPlanInput): IntradayPlan {
   const scheduledShare = scheduledBudget(input.requestQuota, input.ondemandReservePct);
   const dailyAllowance = Math.floor(scheduledShare / Math.max(1, input.tradingDaysInWindow));
@@ -88,10 +132,11 @@ export function planIntraday(input: IntradayPlanInput): IntradayPlan {
     intradaySetSize,
     intradaySet,
     intradaySetSmallerThanPollingSet: intradaySet.length < input.rankedAssetIds.length,
-    spacingMinutes: Math.max(
-      input.cadenceFloorMinutes,
-      Math.floor(input.sessionMinutes / Math.max(1, input.pollsPerAsset)),
-    ),
+    spacingMinutes: intradaySpacingMinutes({
+      pollsPerAsset: input.pollsPerAsset,
+      sessionMinutes: input.sessionMinutes,
+      cadenceFloorMinutes: input.cadenceFloorMinutes,
+    }),
     canSpend: (usedToday) => usedToday < todayCap,
   };
 }

@@ -180,7 +180,7 @@ async function build(grouping: Grouping, scope: Scope = { kind: 'portfolio' }) {
     query: result,
     thresholdPct: 20,
     quotedAt: new Date('2026-08-14T17:30:00Z'),
-    delayMinutes: 30,
+    updateEveryMinutes: 30,
   });
 }
 
@@ -325,7 +325,7 @@ describe('SPEC-015 AC — BR-015-10 / DL-015-06: the cross-report equality', () 
       query: result,
       thresholdPct: 20,
       quotedAt: null,
-      delayMinutes: 30,
+      updateEveryMinutes: 30,
     });
     const patrimonio = buildPortfolioValueReport({
       query: result,
@@ -347,7 +347,7 @@ describe('SPEC-015 AC — BR-015-10 / DL-015-06: the cross-report equality', () 
       query: result,
       thresholdPct: 20,
       quotedAt: null,
-      delayMinutes: 30,
+      updateEveryMinutes: 30,
     });
     const patrimonio = buildPortfolioValueReport({
       query: result,
@@ -382,7 +382,7 @@ describe('SPEC-015 AC — BR-015-05: the concentration flag', () => {
         query: result,
         thresholdPct,
         quotedAt: null,
-        delayMinutes: 30,
+        updateEveryMinutes: 30,
       })
         .rows.filter((row) => row.concentrated)
         .map((row) => row.assetCode);
@@ -542,6 +542,6 @@ describe('SPEC-015 AC — BR-015-13: quote freshness', () => {
     expect(report.quotes.quotedAt?.toISOString()).toBe('2026-08-14T17:30:00.000Z');
     // SPEC-008 BR-008-04: the tier is stated so the product never implies
     // real-time.
-    expect(report.quotes.delayMinutes).toBe(30);
+    expect(report.quotes.updateEveryMinutes).toBe(30);
   });
 });

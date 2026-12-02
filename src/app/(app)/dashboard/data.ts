@@ -1,3 +1,5 @@
+import { officialCloseIsNewerThanQuote } from '@/core/quotes/price-tier';
+import { resolveIntradayTiming } from '@/adapters/quotes/intraday-freshness';
 import { resolveConfig } from '@/config/resolve';
 import { SystemClock, type Clock } from '@/core/shared/clock';
 import type { AssetId, UserId } from '@/core/shared/ids';
@@ -113,7 +115,7 @@ export async function loadDashboard(
         lastImportAt,
         earliestSnapshot,
         hasEverHeldAnything,
-        delayMinutes,
+        timing,
         thresholdDays,
         onboarding,
         monthEnd,
@@ -126,10 +128,9 @@ export async function loadDashboard(
         port.earliestSnapshotDate(),
         // BR-020-26 — see `hasAnyPosition`. A closed position counts.
         port.hasAnyPosition(),
-        // SPEC-008 BR-008-04 — the delay tier, read through the resolver so a
-        // runtime cadence degradation (BR-008-22) is reflected on screen
-        // rather than contradicted by it.
-        resolveConfig('quotes.cadence_minutes', { db: tx, userId }),
+        // SPEC-008 BR-008-04/22 — the tier the screen states: how often an
+        // intraday-set quote is refreshed, derived as the poller derives it.
+        resolveIntradayTiming(tx, userId),
         // BR-005-28 — a **user**-level key, so a quarterly importer's own
         // setting wins over the deployment default here exactly as it does on
         // `/import` and in the reminder job.
@@ -196,16 +197,20 @@ export async function loadDashboard(
         current: rereader.reread(item.source, item.row.raw) ?? item.row.record,
       }));
 
-      const [pending, quotedAt] = await Promise.all([
+      const [pending, quotedAt, latestClose] = await Promise.all([
         listPendingAllocations(walletDeps, userId),
         port.latestQuoteAt([...assetLabels.keys()]),
+        port.latestOfficialCloseDate([...assetLabels.keys()]),
       ]);
 
       return {
         summary: buildDashboardSummary({
           query: query.value,
           quotedAt,
-          delayMinutes: delayMinutes.value,
+          updateEveryMinutes: timing.spacingMinutes,
+          officialCloseAt: officialCloseIsNewerThanQuote(quotedAt, latestClose)
+            ? latestClose
+            : null,
           lastImportAt,
           earliestSnapshot,
           monthEnd,

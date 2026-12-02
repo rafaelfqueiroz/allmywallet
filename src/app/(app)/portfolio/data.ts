@@ -1,4 +1,6 @@
 import { withTenant } from '@/db/tenant';
+import { officialCloseIsNewerThanQuote } from '@/core/quotes/price-tier';
+import { resolveIntradayTiming } from '@/adapters/quotes/intraday-freshness';
 import { resolveConfig } from '@/config/resolve';
 import { SystemClock, type BusinessDate, type Clock } from '@/core/shared/clock';
 import type { AssetId, UserId } from '@/core/shared/ids';
@@ -67,15 +69,14 @@ export async function loadCurrentComposition(
   return withTenant(userId, async (tx) => {
     const port = new DrizzleReportDataPort(tx, userId, clock);
 
-    const [wallets, earliest, lastImportAt, thresholdPct, delayMinutes] = await Promise.all([
+    const [wallets, earliest, lastImportAt, thresholdPct, timing] = await Promise.all([
       port.listWallets(),
       port.earliestSnapshotDate(),
       port.lastImportAt(),
       resolveConfig('reports.concentration_threshold_pct', { db: tx, userId }),
-      // SPEC-008 BR-008-04 — the delay tier. A deployment-level key, but read
-      // through the same resolver so a runtime degradation (BR-008-22) is
-      // reflected on screen rather than contradicted by it.
-      resolveConfig('quotes.cadence_minutes', { db: tx, userId }),
+      // SPEC-008 BR-008-04/22 — the tier the screen states: how often an
+      // intraday-set quote is refreshed, derived as the poller derives it.
+      resolveIntradayTiming(tx, userId),
     ]);
 
     const query = await runReportQuery(
@@ -100,6 +101,9 @@ export async function loadCurrentComposition(
       ),
     ];
 
+    const quotedAt = await port.latestQuoteAt(assetIds);
+    const latestClose = await port.latestOfficialCloseDate(assetIds);
+
     return {
       wallets,
       query,
@@ -107,8 +111,9 @@ export async function loadCurrentComposition(
       report: buildCompositionReport({
         query: query.value,
         thresholdPct: thresholdPct.value,
-        quotedAt: await port.latestQuoteAt(assetIds),
-        delayMinutes: delayMinutes.value,
+        quotedAt,
+        updateEveryMinutes: timing.spacingMinutes,
+        officialCloseAt: officialCloseIsNewerThanQuote(quotedAt, latestClose) ? latestClose : null,
       }),
     };
   });

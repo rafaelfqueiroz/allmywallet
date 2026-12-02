@@ -22,3 +22,19 @@ export function officialCloseIsShown(
   if (quotedAt === null) return true;
   return businessDateInSaoPaulo(quotedAt) <= closeDate;
 }
+
+/**
+ * SPEC-008 BR-008-24 (#271): whether the scope's newest official close is on a
+ * **later** São Paulo day than its newest intraday quote — the header then names
+ * the close tier instead of an older intraday stamp. Stricter than
+ * `officialCloseIsShown`: on the same day the quote's own instant is still the
+ * more informative stamp, so it stays.
+ */
+export function officialCloseIsNewerThanQuote(
+  quotedAt: Date | null,
+  closeDate: BusinessDate | null,
+): boolean {
+  if (closeDate === null) return false;
+  if (quotedAt === null) return true;
+  return businessDateInSaoPaulo(quotedAt) < closeDate;
+}

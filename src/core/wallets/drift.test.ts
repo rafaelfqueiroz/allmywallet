@@ -1,3 +1,4 @@
+import { intradayFreshnessMinutes } from '@/core/quotes/intraday-plan';
 import { describe, expect, it } from 'vitest';
 import { AssetId } from '@/core/shared/ids';
 import { Money, Quantity, sumQuantity } from '@/core/shared/money';
@@ -252,6 +253,21 @@ describe('isPriceUsable — BR-017-21’s three inputs', () => {
         pricedAtOfficialClose: true,
       }),
     ).toBe(false);
+  });
+
+  /** SPEC-008 BR-008-15 (#271): an intraday-set asset is refreshed every spacing minutes, not every cadence. */
+  it('judges an intraday-set quote by spacing + slack: 60-140 minutes old is usable, 146 is not', () => {
+    const cadenceMinutes = intradayFreshnessMinutes({
+      pollsPerAsset: 3,
+      sessionMinutes: 420,
+      cadenceFloorMinutes: 30,
+    });
+    expect(cadenceMinutes).toBe(145);
+    const ago = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000);
+    for (const minutes of [60, 100, 140, 145]) {
+      expect(isPriceUsable({ ...base, cadenceMinutes, fetchedAt: ago(minutes) })).toBe(true);
+    }
+    expect(isPriceUsable({ ...base, cadenceMinutes, fetchedAt: ago(146) })).toBe(false);
   });
 
   it('accepts a quote inside the cadence during an open session', () => {

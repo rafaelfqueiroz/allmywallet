@@ -11,7 +11,7 @@ import type { QuietHoursWindow } from '@/core/opportunity/notify';
 import type { TradingCalendar } from '@/core/quotes/ports';
 import { previousTradingDay } from '@/core/quotes/staleness';
 import { resolveConfig } from '@/config/resolve';
-import { resolveQuoteBudgetConfig } from '@/worker/handlers/composition';
+import { resolveIntradayTiming } from '@/adapters/quotes/intraday-freshness';
 import { B3TradingCalendar } from '@/adapters/calendar/b3-calendar';
 import { DrizzleAssetCatalogRepository } from '@/adapters/db/asset-catalog-repository';
 import { DrizzleConsentRepository } from '@/adapters/db/consent-repository';
@@ -137,10 +137,10 @@ export async function handleOpportunityEvaluate(
   // for the whole walk: it is a property of the calendar, not of a tenant.
   const dailyQuoteFloor = previousTradingDay((date) => calendar.isTradingDay(date), clock.today());
 
-  // BR-018-14: the same `quotes.cadence_minutes` SPEC-008 polls at — reading
-  // a second, feature-local cadence would let this job disagree with the
-  // screen about whether a quote is stale (BR-018-16).
-  const { cadenceMinutes } = await resolveQuoteBudgetConfig(database);
+  // BR-018-14: the same intraday freshness threshold SPEC-008 polls by
+  // (`core/quotes/intraday-plan.ts`) — a second, feature-local one would let
+  // this job disagree with the screen about whether a quote is stale (BR-018-16).
+  const { freshnessMinutes: cadenceMinutes } = await resolveIntradayTiming(database);
   // BR-018-27: deployment-only (`src/config/registry.ts`), resolved once
   // outside the tenant loop rather than per user.
   const quietHours: QuietHoursWindow | null = (

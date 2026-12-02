@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BusinessDate } from '@/core/shared/clock';
-import { officialCloseIsShown } from './price-tier';
+import { officialCloseIsNewerThanQuote, officialCloseIsShown } from './price-tier';
 
 const d = (value: string) => BusinessDate.of(value);
 
@@ -25,5 +25,24 @@ describe('officialCloseIsShown (BR-008-24)', () => {
     expect(officialCloseIsShown(new Date('2026-12-02T14:00:00Z'), null)).toBe(false);
     expect(officialCloseIsShown(null, null)).toBe(false);
     expect(officialCloseIsShown(null, d('2026-12-01'))).toBe(true);
+  });
+});
+
+describe('officialCloseIsNewerThanQuote (BR-008-24 header tier)', () => {
+  it('only a later day than the quote qualifies; the same day keeps the quote stamp', () => {
+    expect(officialCloseIsNewerThanQuote(new Date('2026-11-27T17:00:00Z'), d('2026-12-01'))).toBe(
+      true,
+    );
+    expect(officialCloseIsNewerThanQuote(new Date('2026-12-01T17:00:00Z'), d('2026-12-01'))).toBe(
+      false,
+    );
+    expect(officialCloseIsNewerThanQuote(new Date('2026-12-02T14:00:00Z'), d('2026-12-01'))).toBe(
+      false,
+    );
+  });
+
+  it('with no quote the close is the tier; with no close there is none', () => {
+    expect(officialCloseIsNewerThanQuote(null, d('2026-12-01'))).toBe(true);
+    expect(officialCloseIsNewerThanQuote(new Date(), null)).toBe(false);
   });
 });

@@ -303,8 +303,10 @@ export interface DashboardFreshness {
    * for a fixed-income-only portfolio.
    */
   readonly quotedAt: Date | null;
-  /** BR-008-04's delay tier, in plain minutes — the resolved `quotes.cadence_minutes`. */
-  readonly delayMinutes: number;
+  /** BR-008-04's tier, in plain minutes: how often an intraday-set quote is refreshed (SPEC-008 BR-008-22). */
+  readonly updateEveryMinutes: number;
+  /** BR-008-24 — the scope's newest official close when it is later than its newest intraday quote; the header names it instead of `quotedAt`. */
+  readonly officialCloseAt: BusinessDate | null;
   /** BR-005-27 — when custody data was last imported. `null` before the first import. */
   readonly lastImportAt: BusinessDate | null;
   /** `null` when there has never been an import — "never" is not a number of days. */
@@ -541,7 +543,8 @@ export interface DashboardSummaryInput {
    */
   readonly query: ReportQueryResult;
   readonly quotedAt: Date | null;
-  readonly delayMinutes: number;
+  readonly updateEveryMinutes: number;
+  readonly officialCloseAt?: BusinessDate | null;
   readonly lastImportAt: BusinessDate | null;
   /** The first date this tenant has a valuation snapshot for; `null` before any. */
   readonly earliestSnapshot: BusinessDate | null;
@@ -790,7 +793,8 @@ export function buildDashboardSummary(input: DashboardSummaryInput): DashboardSu
     freshness: {
       valuationAsOf: input.query.asOf,
       quotedAt: input.quotedAt,
-      delayMinutes: input.delayMinutes,
+      updateEveryMinutes: input.updateEveryMinutes,
+      officialCloseAt: input.officialCloseAt ?? null,
       lastImportAt: input.lastImportAt,
       daysSinceImport: daysSinceImport(input.lastImportAt, input.today),
       thresholdDays: input.thresholdDays,

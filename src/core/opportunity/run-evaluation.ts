@@ -1,3 +1,4 @@
+import { PROVIDER_DELAY_MINUTES } from '@/core/quotes/intraday-plan';
 import type { BusinessDate } from '@/core/shared/clock';
 import { OpportunityNotificationId } from '@/core/shared/ids';
 import type { AssetId, UserId } from '@/core/shared/ids';
@@ -200,7 +201,7 @@ export async function evaluateOpportunities(
             state: result.state,
             matched: result.matched,
             threshold: result.threshold,
-            delayMinutes: options.cadenceMinutes,
+            delayMinutes: PROVIDER_DELAY_MINUTES,
           });
         }
       }

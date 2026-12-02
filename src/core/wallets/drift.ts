@@ -96,7 +96,7 @@ export interface PriceFreshness {
   /** SPEC-008 `latest_quotes.fetched_at`, or `null` when there is no intraday quote. */
   readonly fetchedAt: Date | null;
   readonly sessionOpen: boolean;
-  /** The resolved `quotes.cadence_minutes` (SPEC-002), including a runtime degradation. */
+  /** The intraday freshness threshold (`intradayFreshnessMinutes`, SPEC-008 BR-008-15): spacing plus cron slack. */
   readonly cadenceMinutes: number;
   readonly now: Date;
   /**

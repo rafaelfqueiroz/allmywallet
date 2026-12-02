@@ -142,7 +142,7 @@ function bothReports(result: ReportQueryResult, grouping: Grouping) {
       query: result,
       thresholdPct: THRESHOLD_PCT,
       quotedAt: null,
-      delayMinutes: 30,
+      updateEveryMinutes: 30,
     }),
   };
 }

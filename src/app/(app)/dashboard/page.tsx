@@ -1,3 +1,4 @@
+import { PROVIDER_DELAY_MINUTES } from '@/core/quotes/intraday-plan';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { Upload } from 'lucide-react';
@@ -213,10 +214,15 @@ function freshnessLine(
 ): string {
   return [
     t('freshness.valuation', { date: formatBusinessDate(freshness.valuationAsOf) }),
-    freshness.quotedAt === null
-      ? t('freshness.noQuote')
-      : t('freshness.quotedAt', { timestamp: formatDateTime(freshness.quotedAt) }),
-    t('freshness.delay', { minutes: freshness.delayMinutes }),
+    freshness.officialCloseAt !== null
+      ? t('freshness.officialClose', { date: formatBusinessDate(freshness.officialCloseAt) })
+      : freshness.quotedAt === null
+        ? t('freshness.noQuote')
+        : t('freshness.quotedAt', { timestamp: formatDateTime(freshness.quotedAt) }),
+    t('freshness.delay', {
+      minutes: freshness.updateEveryMinutes,
+      providerDelay: PROVIDER_DELAY_MINUTES,
+    }),
     freshness.lastImportAt === null
       ? t('freshness.neverImported')
       : t('freshness.lastImport', { date: formatBusinessDate(freshness.lastImportAt) }),
